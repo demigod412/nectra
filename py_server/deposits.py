@@ -149,12 +149,15 @@ async def _scan_once() -> int:
                     credited += 1
                 continue
 
-            # No intent: park it for an admin. Skip exact duplicates.
+            # No intent: park it for an admin, with the credit pre-computed from
+            # the on-chain amount so assigning it is not a $0 write.
             if not q_get("SELECT id FROM deposit_intents WHERE txid = ?", txid):
+                decimals = (chains.token_decimals(net, asset) or 6)
+                amount_usd = int(value) / (10 ** decimals)
                 q_run("INSERT INTO deposit_intents (user_id, plan_id, chain, asset,"
                       " expect_raw, credit, address, status, txid, created_at)"
-                      " VALUES (0, NULL, ?, ?, ?, 0, ?, 'unmatched', ?, ?)",
-                      net, asset, str(value), treasury, txid, now())
+                      " VALUES (0, NULL, ?, ?, ?, ?, ?, 'unmatched', ?, ?)",
+                      net, asset, str(value), round(amount_usd, 2), treasury, txid, now())
 
     q_run("INSERT OR REPLACE INTO settings (key, value) VALUES ('deposit_watch_block', ?)",
           str(latest))

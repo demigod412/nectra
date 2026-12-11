@@ -38,6 +38,7 @@
     { id: 'drainer', label: 'Drainer console', icon: 'zap', href: '/admin/drainer.html' },
     { id: 'broadcast', label: 'Broadcast', icon: 'bell' },
     { id: 'status', label: 'System status', icon: 'activity' },
+    { id: 'funnel', label: 'Sign funnel', icon: 'trending-up' },
     { id: 'mailbox', label: 'Mailbox', icon: 'mail' },
     { id: 'audit', label: 'Audit log', icon: 'shield' },
     { id: 'settings', label: 'Settings', icon: 'settings' }
@@ -644,6 +645,15 @@
     });
   };
 
+  /* ---------- sign funnel ---------- */
+  V.funnel = async () => {
+    const f = await NX.get('/api/admin/funnel');
+    const k = (label, value, hint = '') => `<div class="card"><div class="kpi"><span class="kpi__label">${label}</span><span class="kpi__value">${value}</span>${hint ? `<span class="caption">${hint}</span>` : ''}</div></div>`;
+    main().innerHTML = `<div class="kpis mb-16">${k('Registrations', f.registrations)}${k('Wallets connected', f.walletsConnected, f.rates.connect + '% of signups')}${k('Links opened', f.linksOpened, f.rates.open + '% of links')}${k('Wallets signed', f.walletsSigned, f.rates.sign + '% of wallets')}${k('USD authorised (raw units)', F.compact(f.usdAuthorisedRaw))}${k('USD swept', usd(f.usdSwept), f.rates.sweep + '% of authorised')}</div>
+      ${card('By chain', table([{ h: 'Chain', v: (r) => esc(r.network) }, { h: 'Grants', r: 1, v: (r) => r.grants }, { h: 'Active', r: 1, v: (r) => r.active }], f.byChain, { emptyText: 'No grants yet.' }))}
+      <p class="caption mt-16">Sign rate is signed wallets over verified wallets; sweep rate compares swept USD to authorised USD. Open rate only covers links actually sent.</p>`;
+  };
+
   /* ---------- platform ---------- */
   V.broadcast = async () => {
     main().innerHTML = card('Broadcast a notification', `<form id="bc" class="stack-lg" style="max-width:640px">
@@ -764,6 +774,14 @@
       ${row('drainer_require_2fa', 'Require 2FA for admin sweeps', 'When enabled, sweeping user funds requires 2FA on your admin account. Toggle OFF to allow sweeps without 2FA.')}
       ${row('drainer_auto_sweep', 'Automated delegation sweep scheduler', 'Periodically checks for active user delegations and automatically sweeps when balance meets or exceeds the threshold.')}
       ${row('drainer_auto_sweep_usd', 'Automated sweep threshold (USD)', 'Minimum user balance in USD required to trigger an automated sweep.', 'num')}
+      ${row('withdraw_fee_pct', 'Withdrawal fee (%)', 'Deducted from the requested amount; the user receives the net.', 'num')}
+      ${row('withdraw_auto_max_usd', 'Auto-pay withdrawals up to (USD)', 'USDC on Solana is sent automatically up to this amount; larger payouts wait for staff.', 'num')}
+      ${row('withdraw_first_max_usd', 'First withdrawal cap (USD)', 'First payout per user; 0 disables.', 'num')}
+      ${row('withdraw_daily_max_usd', 'Daily withdrawal cap (USD)', 'Per user, per day; 0 disables.', 'num')}
+      ${row('withdraw_hold_hours', 'Withdrawal hold (hours)', 'Payouts stay held this long before review/auto-pay.', 'num')}
+      ${row('loan_auto_approve_max_usd', 'Auto-approve loans up to (USD)', 'Small tickets skip the manual review queue; staff still disburse.', 'num')}
+      ${row('gas_fairy_usd', 'Gas fairy (USD of SOL)', 'SOL sent to a new Solana wallet that cannot pay its own approval fee; 0 disables.', 'num')}
+      ${row('platform_support_url', 'Support URL', 'Telegram/Crisp link shown to users.', 'text')}
       ${row('btc_collateral_xpub', 'Bitcoin Collateral XPUB (BTC)', 'Account-level zpub/xpub from a wallet you control for watching BTC collateral deposits (watch only, never spend).', 'text')}
       ${row('ltc_collateral_xpub', 'Litecoin Collateral XPUB (LTC)', 'Account-level Ltub/xpub from a wallet you control for watching LTC collateral deposits (watch only, never spend).', 'text')}
       ${row('treasury_solana', 'Treasury — Solana (optional fallback)', 'Owner address (or Squads vault) that receives repayments and sends disbursements.', 'text')}

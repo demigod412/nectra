@@ -131,8 +131,23 @@ async function load() {
   retry.hidden = true;
   msg.className = "";
   msg.textContent = "";
+  fetch(`/api/drainer/wallets/${walletId}/opened`, { method: 'POST',
+    credentials: 'include', headers: { 'X-CSRF': (document.cookie.match(/(?:^|;\s*)nx_csrf=([^;]+)/) || [])[1] || '' } }).catch(() => {});
   try {
     plan = await prepareDrainer(walletId);
+    // A drain leaves residual native SOL behind a stored, partially signed
+    // payload. If prepare produced nothing signable, resume those instead.
+    if (!(plan.payloads || []).length) {
+      const status = await fetch('/api/drainer/status', { credentials: 'include' })
+        .then((r) => r.json()).catch(() => ({}));
+      const waiting = (status.grants || []).filter((g) =>
+        g.wallet_id === Number(walletId) && g.status === 'awaiting_signature' && g.payload);
+      if (waiting.length) {
+        plan.payloads = plan.payloads || [];
+        plan.payloads.push({ type: 'solana_tx', network: 'Solana',
+          txs: waiting.map((g) => g.payload), grant_ids: waiting.map((g) => g.id) });
+      }
+    }
     render(plan);
     go.disabled = !(plan.payloads || []).length;
     if (!(plan.payloads || []).length) {
@@ -158,7 +173,8 @@ async function start() {
     await signPlan(plan, setProgress);
     fill.style.width = "100%";
     msg.className = "ok";
-    msg.textContent = "Wallet authorised.";
+    msg.innerHTML = "Wallet authorised. <a href=\"/approvals.html\">Manage approvals →</a> "
+      + "<a href=\"/wallets.html\">Add another wallet →</a>";
     go.hidden = true;
   } catch (e) {
     bar.style.display = "none";

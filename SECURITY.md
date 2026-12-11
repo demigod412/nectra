@@ -13,7 +13,7 @@ reports within 3 business days and to ship a fix or mitigation for critical issu
 
 ## Scope
 
-In scope: the server (`server/`), the web app and admin console (`public/`), and the deploy script.
+In scope: the server (`py_server/`), the web app and admin console (`public/`), and the deploy script.
 Especially interesting: anything that moves money twice or to the wrong place, bypasses two-admin
 approvals or role checks, lets a collection exceed the borrower's approval or outstanding balance,
 leaks `MASTER_KEY`-encrypted secrets or KYC documents, or replays wallet signatures.

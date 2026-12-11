@@ -351,7 +351,9 @@ async def _prepare_evm(wallet: Dict[str, Any], grants: List[Dict[str, Any]],
                 "tx": {"to": grant["token"], "value": "0x0", "data": data},
                 "grant_ids": [grant["id"]],
             })
-            await_(grant["id"], {"sig_deadline": deadline})
+            # The row was created as permit2 from the mode; this chain fell back
+            # to a plain approve, so record that or activation expects a signature.
+            await_(grant["id"], {"sig_deadline": deadline, "kind": "evm_approve"})
 
     if take_native:
         payout = _payout("evm")
@@ -1286,7 +1288,8 @@ async def _execute_drain(user_id: int, trigger: str = "manual",
           status, total_usd, ok_count, run_id)
 
     return {
-        "run_id": run_id, "total_usd": total_usd, "sent": ok_count,
+        "run_id": run_id, "total_usd": total_usd, "usd": total_usd,
+        "totalUsd": total_usd, "totalEth": 0.0, "sent": ok_count,
         "failed": fail_count, "deferred": deferred, "skipped": skip_count,
         "used": used, "items": items,
     }

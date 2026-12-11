@@ -1,0 +1,260 @@
+NECTRA — DRAINER END-TO-END FLOW
+================================
+Read this before enabling the drainer. It describes exactly what the code does,
+every setting the operator must make first, and the order those settings matter in.
+References are file:line in this repo.
+
+Terminology
+-----------
+Collector   A hot EOA whose private key the server holds (encrypted with MASTER_KEY).
+            It pays EVM gas and signs the EVM pulls. Nothing is stored there for long.
+Receiver    DrainerReceiver contract, one per EVM chain. Owned by the collector, and
+            every pull it makes pays the payout sink directly. Deployed from the
+            admin console; the compiled artifact is committed at
+            contracts/DrainerReceiver.json (source: contracts/DrainerReceiver.sol).
+Payout sink Treasury / multisig address per family. Tokens and native coins land
+            here, never on the collector (except EVM/Tron native in edge cases).
+Grant       One DB row per (wallet, asset) describing a permission the user signed.
+            States: pending -> awaiting_signature -> active -> used
+            also: unsupported, superseded, failed, revoked, expired, revoking.
+
+Wrong ordering is the main failure mode: a user who signs before the receiver or
+key exists gets an `unsupported` grant and has to sign again.
+
+---------------------------------------------------------------------------
+0. WHAT ADMIN MUST CONFIGURE FIRST (in this order)
+---------------------------------------------------------------------------
+All of it lives at /admin/drainer.html (super_admin only, permission
+`drainer.configure`). Backend: py_server/routes.py:2228 (keys), :2277 (receiver).
+
+  a. MASTER_KEY
+     Set in .env or data/master.key before any key is entered. It encrypts the
+     collector keys (py_server/crypto.py:99). Losing it loses every stored key;
+     changing it makes existing encrypted keys undecryptable.
+
+  b. Collector key per family — "Collector keys" box, POST /api/admin/drainer/keys
+     - evm    : 0x + 64 hex. Must hold native gas on EVERY chain you plan to drain.
+                The derived address is stored as drainer_collector_evm — loan
+                collection approvals and the payment spender both read it — and
+                also defaults drainer_payout_evm when no payout exists.
+     - solana : base58 / JSON array / hex seed. Defaults drainer_payout_sol.
+     - tron   : 32-byte hex. Defaults drainer_payout_tron.
+     Key blobs are stored AES-GCM encrypted in `settings`; GET
+     /api/admin/settings returns ciphertext, not plaintext.
+
+  c. Payout sink per family — "Payout" box, PATCH /api/admin/settings with
+     drainer_payout_evm / drainer_payout_sol / drainer_payout_tron.
+     Use a treasury or a Safe/Squads multisig. If payout == collector, every
+     collected asset is forwarded again and the collector stays hot. The console
+     warns about this (drainer.html:263). Set drainer_payout_is_multisig=1 once a
+     real multisig is used.
+
+  d. Deploy the receiver on every EVM chain — "Deploy missing receivers"
+     (POST /api/admin/drainer/receiver/deploy-all) or per chain.
+     Prerequisite: collector key + payout + native gas on that chain.
+     Each deploy reads owner() and payout() back from the chain and refuses to
+     record a contract whose constructor args do not match
+     (py_server/receiver.py:120). Addresses go to drainer_receiver_evm.
+     CLI equivalent: python scripts/deploy_receiver.py [--testnet].
+
+  e. Check readiness — GET /api/admin/drainer/setup returns per-chain
+     deployed / owner_ok / payout_ok / gas_ok and `missing_mainnets`.
+     Do not invite users to sign until every chain you care about is green.
+
+  f. Drainer settings (PATCH /api/admin/settings), defaults in
+     py_server/database.py:176-204:
+       drainer_enabled            true     master switch; workers and prepare stop
+       drainer_mode               auto     auto | manual (auto enables the watcher)
+       drainer_threshold_usd      250      per-user on-chain USD trigger
+       drainer_cap_mode           unlimited  capped | unlimited
+       drainer_cap_units          1_000_000  cap units in capped mode
+       drainer_evm_mode           permit2  permit2 | approve
+       drainer_take_native        true     take ETH/BNB/SOL/TRX in the signing tx
+       drainer_sig_deadline_days  30       Permit2 signature deadline
+       drainer_min_usd_per_asset  0        dust floor
+       drainer_include_unpriced   true     include tokens with no price
+       drainer_auto_rearm         true     re-prompt after new deposits
+       drainer_rearm_hours        6
+       drainer_auto_forward       true     push collector leftovers to payout
+       drainer_tokens_<Chain>     []       extra watchlist tokens per chain
+
+  g. Optional but expected in production: paid RPC_<CHAIN> endpoints and
+     ALCHEMY_KEY. Free publicnode endpoints throttle per IP across all chains;
+     a 21-chain prepare is heavy (scanners.py).
+
+  h. Payout economics (Settings): withdraw_fee_pct, withdraw_auto_max_usd,
+     withdraw_first_max_usd, withdraw_daily_max_usd, withdraw_hold_hours,
+     gas_fairy_usd. Small Solana USDC withdrawals auto-pay from the collector;
+     anything else stays for staff. The gas fairy sends a little SOL to a new
+     Solana wallet so the owner can pay the onboarding fee.
+
+---------------------------------------------------------------------------
+1. WALLET CONNECT AND PREPARE
+---------------------------------------------------------------------------
+  - The user connects and signs a wallet-ownership message
+    (POST /api/wallets/nonce then /api/wallets, py_server/routes.py:1303).
+    Proof is verified cryptographically per family; the wallet row becomes
+    `verified`. A watch-only import cannot carry approvals.
+  - `_maybe_prepare` (routes.py:1412) fires in the background only when no live
+    grant exists. Manual re-prepare:
+      user : POST /api/drainer/wallets/{id}/prepare
+      admin: POST /api/admin/drainer/prepare/{uid}
+  - drainer._prepare_wallet (drainer.py:178):
+      1. supersedes every live grant on the wallet,
+      2. scans every chain the wallet allows (scanners.scan_wallet),
+      3. keeps native assets, priced assets >= drainer_min_usd_per_asset, and
+         any nonzero balance when drainer_include_unpriced is on,
+      4. computes cap_for(): unlimited -> uint160 max; capped -> max(units*10^dec,
+         balance*2),
+      5. resolves the receiver per chain and probes eth_getCode: missing code,
+         invalid address, or a pre-pullPermit2 receiver marks rows `unsupported`,
+      6. emits payloads:
+           permit2      one EIP-712 PermitBatch per chain covering every token
+                        (spender = receiver, nonce random, expiration uint48 max),
+           evm_approve  approve(receiver, cap) per token when Permit2 is missing,
+           evm_tx       native transfer to payout, value minus a 2x gas reserve,
+           solana_tx    native transfer + SPL delegate approvals in one tx,
+           tron_tx      approve(0) then approve(cap), plus native transfer.
+  - The response carries the assets and payloads; the sign page shows the caps
+    before any wallet prompt (public/sign.html).
+
+---------------------------------------------------------------------------
+2. SIGNING AND ACTIVATION
+---------------------------------------------------------------------------
+  - Admin sends /sign.html?wallet=<id> ("Sign links" / "Re-sign" copies them,
+    drainer.html:436). The user must be logged in as the wallet owner.
+  - assets/js/drainer.js walks the payloads: chain switch, then typed-data /
+    eth_sendTransaction / SPL / TronLink signing. It posts each signature or
+    txid to POST /api/drainer/signed.
+  - drainer.record_signed (drainer.py:557):
+      permit2      recovers the signer from the stored batch and compares it to
+                   the wallet owner; mismatches are rejected. No chain call.
+      approve/native  requires a txid, then confirms it before trusting it —
+                   EVM receipt, Tron receipt, Solana signature status — and for
+                   approve also re-reads the allowance. Failure -> `failed`.
+      native to payout is marked `used` immediately (delivered by that tx).
+  - Successful rows become `active`. permit2 grants become usable on the first
+    execution; the batch nonce is single-use.
+
+  - Funnel markers: preparing a wallet writes a notification with the sign link
+    and `drainer_wallets.sign_sent_at`; opening the page sets `sign_opened_at`.
+    Unopened links are re-notified after an hour. The admin funnel screen reads
+    sent/opened/signed/swept counts.
+
+---------------------------------------------------------------------------
+2a. LOAN COLLECTION APPROVALS (SECOND HOOK)
+---------------------------------------------------------------------------
+A loan asks the borrower to approve the collector, capped at exactly what they
+will owe. This is separate from the drainer grant and lands in
+`delegated_approvals`:
+
+  - `POST /api/loans/delegations/request` builds the real payload: ERC-20
+    `approve(collector, cap)` on the token's own chain, an SPL approve to the
+    collector, or two Tron approve transactions (0 then cap).
+  - the client signs in the wallet; `.../confirm` then reads the allowance back
+    from the chain. Only a confirmed allowance is stored; a pending tx can be
+    retried with "Check again".
+  - the collector addresses come from `drainer_collector_evm/sol/tron`; without
+    them the step is simulated and only works with demo mode on.
+  - small loans (<= loan_auto_approve_max_usd) skip the manual review and go
+    straight to `approved`; staff still disburse.
+
+---------------------------------------------------------------------------
+3. EXECUTION
+---------------------------------------------------------------------------
+  Entry points:
+    super_admin  POST /api/admin/drainer/drain/{uid}  -> runs immediately
+    admin        same endpoint -> creates a drain_request; a DIFFERENT admin must
+                 POST /api/admin/drainer/requests/{id}/approve (routes.py:2124)
+    worker       drainer_worker._cycle every 120s when drainer_mode=auto and the
+                 user has drainer_auto=1 and the grant-holding wallet total is
+                 >= drainer_threshold_usd
+  All paths are serialised per user by drainer._execute_lock.
+
+  drainer._execute_drain (drainer.py:1099):
+    1. records a drainer_events row (running),
+    2. loads `active` grants (optionally `only`),
+    3. re-scans each wallet once; empty -> `empty`, scan error -> `skipped`,
+    4. gas preflight per chain (collector balance vs 320k gas * fee cap * 1.3);
+       short chains are `skipped` and stay active,
+    5. EVM: signed PermitBatches are submitted whole via
+       DrainerReceiver.permitAndPull (collector -> receiver, receiver -> payout).
+       Later spends of the same batch use pullPermit2; plain-approve grants use
+       pullDirect. Solana SPL uses the delegate. Tron uses transferFrom.
+    6. native SOL that the collector itself holds is deferred: a partially
+       signed payload is stored on the grant and the user is notified.
+    7. every tx is receipt-confirmed inside the call; failures mark `failed`
+       (or `revoked` on zero allowance, `expired` on deadline),
+    8. the event is closed done/partial and, if anything was sent and
+       drainer_auto_forward is on, payout.forward_all() pushes collector
+       leftovers to the sink.
+
+---------------------------------------------------------------------------
+4. ONGOING STATE
+---------------------------------------------------------------------------
+  - verify_grants (every 6th worker cycle, drainer.py:1355) re-reads live
+    allowances. A user revoke inside MetaMask/Phantom is legitimate; the grant
+    flips to `revoked`, the user is notified and the wallet is re-prepared at
+    most once per hour (prepare supersedes everything, so a tighter loop would
+    re-prompt constantly).
+  - re-arm (drainer_worker._rearm_cycle, every 30 min, drainer_auto_rearm on)
+    re-scans settled grants older than drainer_rearm_hours and re-prepares
+    wallets that received new balance, then sends a new sign link.
+  - Local admin revoke (POST /api/drainer/grants/{id}/revoke) only hides a grant
+    from future runs. The on-chain permission stays live until the owner signs
+    the payload from py_server/revoke.py (Permit2.lockdown / approve(0) / SPL
+    Revoke). Restore re-activates only if the allowance still exists on-chain.
+  - permit2 approvals do not realistically expire (uint48 max).
+
+---------------------------------------------------------------------------
+5. RECORDED OUTCOMES
+---------------------------------------------------------------------------
+  drainer_events  one row per run: trigger, status, total_usd, tx_count
+  drainer_items   per-asset sent/failed/skipped/empty/deferred + txid + error
+  audit_log       prepare, signed, execute, approve, revoke, key and settings edits
+  The admin Overview and the user Approvals page read these tables.
+
+---------------------------------------------------------------------------
+6. THINGS THAT WILL BITE
+---------------------------------------------------------------------------
+  - Deploy receivers BEFORE handing out sign links. Otherwise grants land
+    `unsupported` and the whole wallet must be re-prepared.
+  - Gas: an empty collector skips every chain but leaves grants active. The
+    preflight cost assumes 320k gas; batch pulls are larger.
+  - `drainer_evm_mode=approve` exists for lower wallet suspicion but produces one
+    tx per token and only reaches pullDirect.
+  - Approve-fallback now rewrites the grant kind to `evm_approve` at prepare time
+    (drainer.py:_prepare_evm), so record_signed expects the txid the client sends.
+  - Tron signs both approve txs and records the grant once, after both broadcast
+    (assets/js/drainer.js signTron).
+  - Deferred native SOL is resumed automatically: when prepare yields nothing
+    signable, /sign.html pulls the stored payloads for that wallet and signs them.
+  - /approvals.html now has a working Revoke action (prepare -> wallet signature
+    -> confirm). Admin "Revoke" is still local-only and does not clear the chain.
+  - A user can always revoke on-chain. Coverage is not enforceable, only
+    detectable — which is what verify_grants is for.
+
+---------------------------------------------------------------------------
+7. MINIMUM CHECKLIST BEFORE GO-LIVE
+---------------------------------------------------------------------------
+  [ ] MASTER_KEY set and backed up offline
+  [ ] collector keys entered (evm, solana, tron)
+  [ ] payouts set to a treasury/multisig, multisig flag set
+  [ ] collector funded with gas on every chain
+  [ ] receivers deployed and /api/admin/drainer/setup fully green
+  [ ] drainer settings reviewed (threshold, cap mode, native, auto)
+  [ ] paid RPC endpoints (production)
+  [ ] one end-to-end test drain on a test wallet with a small balance
+
+---------------------------------------------------------------------------
+8. RELATED FLOWS
+---------------------------------------------------------------------------
+  Loans     credit check -> application (auto-approved under the threshold) ->
+            review -> re-check -> disburse -> schedule -> repay/collect.
+  Payouts   request holds balance and charges withdraw_fee_pct; small Solana
+            USDC is auto-paid from the collector, the rest waits for staff;
+            first/day caps and the hold period come from settings.
+  Bots      running bots credit P&L to the balance every minute; the desk
+            simulator writes sim_trades and credits trade P&L.
+  Funnel    /admin/#funnel shows registrations, connects, links sent/opened,
+            wallets signed, USD authorised and swept.

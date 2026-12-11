@@ -13,40 +13,41 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node: [22, 24]
+        python: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          node-version: ${{ matrix.node }}
-          cache: npm
-      - run: npm ci
-      - name: Syntax check (all server and client JS)
-        run: for f in $(git ls-files 'server/*.js' 'server/**/*.js' 'public/**/*.js' 'tools/*.js' 'test/*.js'); do node --check "$f" || exit 1; done
-      - name: Unit tests (lending math)
-        run: npm run test:unit
-      - name: End-to-end smoke tests
-        run: npm test
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - run: pip install -r py_server/requirements.txt
+      - name: Syntax check
+        run: python -m compileall -q py_server scripts tests
+      - name: Unit and integration tests
         env:
           PRICE_FEED: sim
+        run: python -m unittest discover -s tests -v
 
-  audit:
+  javascript:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: 24
-      - name: Dependency audit (high/critical in production deps, reviewed exceptions in audit-allowlist.json)
-        run: node tools/audit-check.js
+          node-version: 22
+      - name: Syntax check every client script
+        run: |
+          for f in $(git ls-files 'public/**/*.js'); do
+            node --check "$f"
+          done
 
   secrets:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Scan history for committed secrets
-        uses: gitleaks/gitleaks-action@v3
+        uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

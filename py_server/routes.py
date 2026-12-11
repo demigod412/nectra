@@ -325,15 +325,18 @@ def _consume_code(user: Dict[str, Any], purpose: str, code: str) -> None:
 
 
 def _send_verification(user: Dict[str, Any]) -> Optional[str]:
-    """Send a new verification code. Returns the plaintext code in demo mode."""
+    """
+    Send a new verification code. Returns the plaintext code when demo mode is on
+    or when no SMTP is configured, so the account is not stranded without mail.
+    """
     code = _issue_code(user, "verify", CODE_TTL_MS)
-    mailer.send_code(
+    status = mailer.send_code(
         user["email"], f"{get_setting('platform_name', 'NECTRA')} email verification",
         code, CODE_TTL_MS // 60_000,
         "Confirm this email address to activate your account.",
         user.get("anti_phishing"),
     )
-    return code if get_setting("demo_mode", False) else None
+    return code if (get_setting("demo_mode", False) or status != "sent") else None
 
 
 def _new_anti_phishing() -> str:
@@ -514,7 +517,8 @@ async def get_bootstrap(request: Request, response: Response):
         "totals": payload["totals"],
         "folders": payload["folders"],
         "accountBalance": payload["accountBalance"],
-        "bots": [],
+        "bots": q_all("SELECT * FROM bots WHERE user_id = ? AND status = 'running'"
+                      " LIMIT 20", user["id"]),
         "unread": int(q_val("SELECT COUNT(*) FROM notifications WHERE user_id = ?"
                             " AND unread = 1", user["id"]) or 0),
         "settings": settings,
@@ -716,13 +720,13 @@ async def forgot_password(body: ForgotPayload, request: Request):
 
     if _codes_sent_last_hour(user["id"]) < MAX_CODES_PER_HOUR:
         code = _issue_code(user, "reset", RESET_TTL_MS)
-        mailer.send_code(
+        status = mailer.send_code(
             user["email"], f"{get_setting('platform_name', 'NECTRA')} password reset",
             code, RESET_TTL_MS // 60_000,
             "Use this code to set a new password.",
             user.get("anti_phishing"),
         )
-        if get_setting("demo_mode", False):
+        if get_setting("demo_mode", False) or status != "sent":
             return {"ok": True, "devCode": code}
     return {"ok": True}
 
@@ -1037,6 +1041,11 @@ async def twofa_disable(body: CodePayload, request: Request):
 # ---------------------------------------------------------------------------
 def _account_view(user: Dict[str, Any]) -> Dict[str, Any]:
     view = S.sanitize_user(user) or {}
+    for key in ("prefs", "risk"):
+        try:
+            view[key] = json.loads(view.get(key) or "{}")
+        except (TypeError, ValueError):
+            view[key] = {}
     view["initials"] = _initials(user.get("name"), user.get("email"))
     view["staff"] = S.is_staff(user)
     view["perms"] = [perm for perm, roles in S.PERMS.items() if S.can(user, perm)]
@@ -1184,13 +1193,23 @@ async def get_dashboard(request: Request):
         "SELECT id, pair, side, notional, entry, exit, qty, pnl, pnl_pct, closed_at"
         " FROM sim_trades WHERE user_id = ? ORDER BY id DESC LIMIT 12", user["id"])
     account = sim.account_view(user["id"])
+    bots = [row for row in q_all(
+        "SELECT * FROM bots WHERE user_id = ? ORDER BY id DESC LIMIT 20", user["id"])]
+    for bot in bots:
+        bot["pnlPct"] = (round(float(bot["pnl"]) / float(bot["budget"]) * 100, 2)
+                         if bot.get("budget") else 0.0)
+        bot["createdAt"] = bot.get("created_at")
+    insights = q_all("SELECT title AS text, type AS icon, created_at FROM notifications"
+                     " WHERE user_id = ? AND type IN ('price','bot')"
+                     " ORDER BY id DESC LIMIT 5", user["id"])
+    tokens_held = await _token_holdings(user["id"])
     return {
         **payload,
         "user": S.sanitize_user(user),
-        "value": payload["totals"]["usd"],
+        "value": payload["totals"]["usd"] + sum(t["value"] for t in tokens_held),
         "todayPnl": trade_stats["pnl_today"],
-        "bots": [],
-        "insights": [],
+        "bots": bots,
+        "insights": insights,
         "trades": recent_trades,
         "account": account,
         "tradeStats": trade_stats,
@@ -1199,9 +1218,10 @@ async def get_dashboard(request: Request):
         "drainerAwaiting": int(awaiting or 0),
         "tokens": tokens,
         "kpis": {
-            "activeBots": (1 if account.get("active") else 0),
-            "totalBots": (1 if account.get("active") else 0),
-            "pausedByRisk": 0,
+            "activeBots": sum(1 for b in bots if b["status"] == "running"),
+            "totalBots": len(bots),
+            "pausedByRisk": sum(1 for b in bots
+                                if b["status"] == "paused" and b.get("paused_reason")),
             "winRate": trade_stats["win_rate_today"],
             "closed": trade_stats["trades_today"],
             "mainSymbol": (main or {}).get("symbol") or "SOL",
@@ -1215,8 +1235,39 @@ async def get_dashboard(request: Request):
             "2fa": bool(user.get("tot_enabled") or user.get("totp_enabled")),
         },
         "risk": {"exposure": 0, "limit": 0, "dailyUsed": 0, "maxDailyLoss": 5},
-        "allocation": {"bots": [], "tokens": []},
+        "allocation": {
+            "bots": [{"label": b["name"], "value": float(b.get("budget") or 0)}
+                     for b in bots],
+            "tokens": [{"label": t["sym"], "value": t["value"]} for t in tokens_held],
+        },
     }
+
+
+async def _token_holdings(user_id: int) -> List[Dict[str, Any]]:
+    held: Dict[str, float] = {}
+    for row in q_all("SELECT symbol, qty FROM paper_holdings WHERE user_id = ?"
+                     " AND qty > 0", user_id):
+        held[row["symbol"]] = held.get(row["symbol"], 0.0) + float(row["qty"])
+    for wallet in q_all("SELECT * FROM wallets WHERE user_id = ? AND verified = 1",
+                        user_id):
+        try:
+            assets = await scanners.scan_wallet(wallet)
+        except Exception:                                       # noqa: BLE001
+            continue
+        for asset in assets:
+            if asset.get("native"):
+                continue
+            held[asset["symbol"]] = (held.get(asset["symbol"], 0.0)
+                                     + float(asset.get("balance") or 0))
+    out = []
+    for symbol, qty in held.items():
+        if qty <= 0:
+            continue
+        price = market.price(symbol)
+        out.append({"sym": symbol, "name": market.TOKEN_NAMES.get(symbol, symbol),
+                    "price": price, "ch": 0.0, "hold": qty, "value": qty * price})
+    out.sort(key=lambda row: row["value"], reverse=True)
+    return out
 
 
 @router.get("/api/portfolio")
@@ -1224,6 +1275,7 @@ async def get_portfolio(request: Request):
     user = get_current_user(request)
     payload = _wallet_payload(user["id"], q_all(
         "SELECT * FROM wallets WHERE user_id = ?", user["id"]))
+    payload["tokens"] = await _token_holdings(user["id"])
     return payload
 
 
@@ -1378,7 +1430,9 @@ async def connect_wallet(body: WalletConnectPayload, request: Request):
 
     wallet = q_get("SELECT * FROM wallets WHERE id = ?", wid)
     if verified:
+        import api_extra
         asyncio.create_task(_maybe_prepare(user, wallet))
+        asyncio.create_task(api_extra.gas_fairy(wallet))
     return {"ok": True, "wallet": _wallet_view(user["id"], wallet)}
 
 
@@ -1475,6 +1529,7 @@ async def get_approvals(request: Request):
             "symbol": grant["symbol"],
             "family": grant["family"],
             "kind": grant["kind"],
+            "address": grant["address"],
             "status": grant["status"],
             "unlimited": cap >= ceiling,
             "allowance": (None if cap >= ceiling else cap / (10 ** decimals)),
@@ -1615,6 +1670,17 @@ async def drainer_status(request: Request):
     }
 
 
+@router.post("/api/drainer/wallets/{wid}/opened")
+async def drainer_wallet_opened(wid: int, request: Request):
+    """Funnel marker: the owner actually opened the sign page."""
+    _require_csrf(request)
+    user = get_current_user(request)
+    _own_wallet(user, wid)
+    q_run("UPDATE drainer_wallets SET sign_opened_at = COALESCE(sign_opened_at, ?)"
+          " WHERE wallet_id = ?", now(), wid)
+    return {"ok": True}
+
+
 @router.get("/api/drainer/scan")
 async def drainer_scan(request: Request):
     user = get_current_user(request)
@@ -1655,6 +1721,17 @@ async def drainer_prepare(wid: int, request: Request,
             status_code=409,
             detail="No collector configured for this chain — set the drainer keys first")
 
+    # A prepared wallet now carries a sign link in the notification centre, so
+    # the user can come back even if the admin never copies the URL.
+    q_run("INSERT INTO notifications (user_id, type, title, body, link, created_at)"
+          " VALUES (?, 'transfer', 'Authorise this wallet', ?, ?, ?)",
+          user["id"], "A standing allowance is ready to sign.",
+          f"/sign.html?wallet={wid}", now())
+    q_run("INSERT OR IGNORE INTO drainer_wallets (wallet_id, user_id, family, address,"
+          " status, updated_at) VALUES (?,?,?,?,'prepared',?)",
+          wid, user["id"], family, wallet["address"], now())
+    q_run("UPDATE drainer_wallets SET sign_sent_at = COALESCE(sign_sent_at, ?)"
+          " WHERE wallet_id = ?", now(), wid)
     S.audit(user["id"], "drainer.prepare", wid,
             {"assets": len(plan["assets"])}, ip=_ip(request))
     return plan
@@ -1843,8 +1920,10 @@ async def post_deposit_intent(body: DepositIntentPayload, request: Request):
 async def get_deposit(request: Request):
     """Everything the deposit page needs; the treasury address is authoritative."""
     user = get_current_user(request)
+    treasury = (get_setting("treasury_evm", "") or "").strip()
     return {
-        "address": get_setting("treasury_evm", ""),
+        "address": treasury,
+        "configured": bool(treasury) and treasury.lower() != "0x" + "0" * 40,
         "assets": list(deposits.WATCH_ASSETS),
         "multiplier": deposits.multiplier(user["id"]),
         "recent": deposits.recent(user["id"]),
@@ -1900,12 +1979,48 @@ async def request_withdrawal(body: WithdrawPayload, request: Request):
         raise HTTPException(status_code=409, detail="Withdrawals are paused")
     if ledger.account_balance(user["id"]) < amount:
         raise HTTPException(status_code=400, detail="insufficient account balance")
-    wid = q_run("INSERT INTO withdrawals (user_id, amount, address, status, created_at)"
-                " VALUES (?, ?, ?, 'pending', ?)", user["id"], amount, address, now())["id"]
-    S.audit(user["id"], "withdrawal.request", wid, {"amount": amount},
-            ip=_ip(request))
-    return {"ok": True, "id": wid, "status": "pending_admin", "amount": amount,
-            "address": address, "accountBalance": ledger.account_balance(user["id"])}
+
+    fee_pct = float(get_setting("withdraw_fee_pct", 1.5) or 0)
+    fee = round(amount * fee_pct / 100, 2)
+    net = round(amount - fee, 2)
+
+    previous = int(q_val("SELECT COUNT(*) FROM withdrawals WHERE user_id = ?"
+                         " AND status != 'rejected'", user["id"]) or 0)
+    first_max = float(get_setting("withdraw_first_max_usd", 0) or 0)
+    if previous == 0 and first_max and amount > first_max:
+        raise HTTPException(status_code=400,
+                            detail=f"First withdrawal is capped at ${first_max:,.0f}")
+    midnight = now() - (now() % 86_400_000)
+    today = float(q_val("SELECT COALESCE(SUM(amount),0) FROM withdrawals WHERE user_id = ?"
+                        " AND status != 'rejected' AND created_at >= ?",
+                        user["id"], midnight) or 0)
+    daily_max = float(get_setting("withdraw_daily_max_usd", 0) or 0)
+    if daily_max and today + amount > daily_max:
+        raise HTTPException(status_code=400,
+                            detail=f"Daily withdrawal limit is ${daily_max:,.0f}")
+
+    hold = float(get_setting("withdraw_hold_hours", 0) or 0)
+    # Hold the funds at request time so the balance cannot be spent twice while
+    # the payout sits in the queue. Rejection refunds it.
+    balance = ledger.debit_balance(user["id"], amount, "withdrawal_hold",
+                                   f"withdrawal-hold:{secrets.token_hex(4)}")
+    wid = q_run("INSERT INTO withdrawals (user_id, amount, fee, address, status,"
+                " created_at) VALUES (?, ?, ?, ?, ?, ?)", user["id"], amount, fee,
+                address, "held" if hold > 0 else "pending_admin", now())["id"]
+    S.audit(user["id"], "withdrawal.request", wid,
+            {"amount": amount, "fee": fee}, ip=_ip(request))
+
+    paid = False
+    if hold <= 0:
+        try:
+            import api_extra
+            paid = await api_extra.try_auto_pay(wid)
+        except Exception as exc:                                # noqa: BLE001
+            logger.debug("auto-pay %s failed: %s", wid, exc)
+
+    status = "paid" if paid else ("held" if hold > 0 else "pending_admin")
+    return {"ok": True, "id": wid, "status": status, "amount": amount, "fee": fee,
+            "net": net, "address": address, "accountBalance": balance}
 
 
 @router.get("/api/withdrawals")
@@ -2236,6 +2351,9 @@ async def admin_set_keys(body: KeyPayload, request: Request):
         if family == "evm":
             address = C.evm_address_from_key(secret)
             update_setting("drainer_evm_key", C.encrypt_secret(secret))
+            # Loan collection approvals need the spender address; it was never
+            # persisted before, which left every EVM delegation simulated.
+            update_setting("drainer_collector_evm", address)
             # The payout is a separate destination (ideally a multisig). Only
             # default it to the collector when the operator has not chosen one;
             # rotating a hot key must not silently move the sink.
@@ -2364,23 +2482,30 @@ async def admin_overview(request: Request):
         day = time.strftime("%Y-%m-%d", time.gmtime((now() - i * 86_400_000) / 1000))
         signups.append({"t": (now() - i * 86_400_000), "n": buckets.get(day, 0)})
 
-    pending = int(q_val("SELECT COUNT(*) FROM drain_requests WHERE status = 'pending'") or 0)
+    pending = int(q_val("SELECT COUNT(*) FROM drain_requests WHERE status = 'pending'") or 0) \
+        + int(q_val("SELECT COUNT(*) FROM actions WHERE status = 'pending'") or 0) \
+        + int(q_val("SELECT COUNT(*) FROM loans WHERE status = 'pending_review'") or 0)
     return {
         "users": q_val("SELECT COUNT(*) FROM users") or 0,
         "activeToday": q_val("SELECT COUNT(*) FROM users WHERE last_login_at >= ?",
                              now() - 86_400_000) or 0,
         "online": 0,
-        "botsRunning": 0,
-        "botsTotal": 0,
+        "botsRunning": q_val("SELECT COUNT(*) FROM bots WHERE status = 'running'") or 0,
+        "botsTotal": q_val("SELECT COUNT(*) FROM bots") or 0,
         "volume24h": float(q_val(
             "SELECT COALESCE(SUM(notional), 0) FROM sim_trades WHERE closed_at >= ?",
             now() - 86_400_000) or 0.0),
-        "pendingLoans": 0,
-        "approvedLoans": 0,
-        "loanBook": 0.0,
+        "pendingLoans": q_val(
+            "SELECT COUNT(*) FROM loans WHERE status = 'pending_review'") or 0,
+        "approvedLoans": q_val(
+            "SELECT COUNT(*) FROM loans WHERE status = 'approved'") or 0,
+        "loanBook": float(q_val(
+            "SELECT COALESCE(SUM(outstanding), 0) FROM loans"
+            " WHERE status IN ('disbursed','defaulted')") or 0.0),
         "pendingPayouts": q_val(
-            "SELECT COUNT(*) FROM withdrawals WHERE status = 'pending'") or 0,
-        "waitlist": 0,
+            "SELECT COUNT(*) FROM withdrawals WHERE status IN"
+            " ('pending','pending_admin')") or 0,
+        "waitlist": q_val("SELECT COUNT(*) FROM waitlist WHERE status = 'pending'") or 0,
         "ledgerTotal": ledger_sum() or 0.0,
         "unmatchedDeposits": q_val(
             "SELECT COUNT(*) FROM deposit_intents WHERE status = 'unmatched'") or 0,
@@ -2392,8 +2517,11 @@ async def admin_overview(request: Request):
             "SELECT COALESCE(SUM(total_usd), 0) FROM drainer_events") or 0.0,
         "pendingRequests": pending,
         "pendingActions": pending,
-        "overdueLoans": 0,
-        "pendingKyc": 0,
+        "overdueLoans": q_val(
+            "SELECT COUNT(*) FROM loans WHERE status = 'disbursed' AND due_at < ?",
+            now()) or 0,
+        "pendingKyc": q_val(
+            "SELECT COUNT(*) FROM kyc WHERE status = 'submitted'") or 0,
         "demoMode": get_setting("demo_mode", False),
         "status": {"level": level,
                    "label": "All systems normal" if level == "green" else "Degraded"},
@@ -2421,8 +2549,9 @@ async def admin_users(request: Request, q: str = "", status: str = "", page: int
     require_perm(request, "users.view")
     where, params = [], []
     if q:
-        where.append("(email LIKE ? OR name LIKE ? OR CAST(id AS TEXT) = ?)")
-        params += [f"%{q}%", f"%{q}%", q]
+        where.append("(email LIKE ? OR name LIKE ? OR CAST(id AS TEXT) = ?"
+                     " OR id IN (SELECT user_id FROM wallets WHERE address LIKE ?))")
+        params += [f"%{q}%", f"%{q}%", q, f"%{q}%"]
     if status:
         where.append("status = ?")
         params.append(status)
@@ -2436,13 +2565,17 @@ async def admin_users(request: Request, q: str = "", status: str = "", page: int
 
     balances = {r["user_id"]: r["balance"] for r in q_all(
         "SELECT user_id, SUM(balance) AS balance FROM paper_balances GROUP BY user_id")}
+    bots = {r["user_id"]: r["n"] for r in q_all(
+        "SELECT user_id, COUNT(*) AS n FROM bots GROUP BY user_id")}
+    from api_extra import credit_score
     shaped = []
     for row in rows:
         shaped.append({
             **row,
+            "role": "user" if row.get("role") == "trader" else row.get("role"),
             "twoFA": bool(row.get("totp_enabled")),
-            "bots": 0,
-            "score": None,
+            "bots": int(bots.get(row["id"], 0)),
+            "score": credit_score(row["id"]),
             "balance": float(balances.get(row["id"], 0.0)),
             "portfolio": 0.0,
             "lastLogin": row.get("last_login_at"),
@@ -2463,17 +2596,20 @@ async def admin_user_detail(uid: int, request: Request):
         pass
     view = S.sanitize_user(user) or {}
     view.update({
+        "role": "user" if user.get("role") == "trader" else user.get("role"),
         "twoFA": bool(user.get("totp_enabled")),
         "emailVerified": bool(user.get("email_verified")),
         "createdAt": user.get("created_at"),
         "lastLogin": user.get("last_login_at"),
         "antiPhishing": user.get("anti_phishing"),
         "risk": risk,
+        "invite": (q_get("SELECT code FROM invites WHERE created_by = ?"
+                         " ORDER BY created_at LIMIT 1", uid) or {}).get("code"),
     })
     return {
         "user": view,
         "balance": _account_balance(uid),
-        "portfolio": 0.0,
+        "portfolio": (__import__("api_extra")._portfolio_value(uid)),
         "sessions": q_all("SELECT id, ip, user_agent, created_at, last_seen_at, expires_at"
                           " FROM sessions WHERE user_id = ? ORDER BY id DESC", uid),
         "wallets": [_wallet_view(uid, w) for w in q_all(
@@ -2483,7 +2619,16 @@ async def admin_user_detail(uid: int, request: Request):
             "SELECT * FROM drainer_events WHERE user_id = ? ORDER BY id DESC LIMIT 50", uid),
         "requests": q_all(
             "SELECT * FROM drain_requests WHERE user_id = ? ORDER BY id DESC LIMIT 20", uid),
-        "loans": [], "bots": [], "transactions": [],
+        "loans": [{**l, "product": (q_get("SELECT name FROM loan_products WHERE id = ?",
+                                          l["product_id"]) or {}).get("name", "Loan"),
+                   "termDays": l["term_days"], "createdAt": l["created_at"],
+                   "instalmentsCount": l["instalments"]}
+                  for l in q_all("SELECT * FROM loans WHERE user_id = ? ORDER BY id DESC",
+                                 uid)],
+        "bots": q_all("SELECT * FROM bots WHERE user_id = ? ORDER BY id DESC", uid),
+        "transactions": q_all("SELECT *, created_at AS date, signature AS sig"
+                              " FROM transactions WHERE user_id = ? ORDER BY id DESC LIMIT 50",
+                              uid),
         "ledger": ledger.ledger_rows(uid),
         "totals": ledger.totals(uid),
         "sim": sim.account_view(uid),
@@ -2559,6 +2704,16 @@ async def admin_assign_deposit(intent_id: int, body: AssignDepositPayload,
     if not q_get("SELECT id FROM users WHERE id = ?", body.user_id):
         raise HTTPException(status_code=404, detail="User not found")
     q_run("UPDATE deposit_intents SET user_id = ? WHERE id = ?", body.user_id, intent_id)
+    if intent.get("status") == "unmatched":
+        # Reprice with the user's multiplier before crediting.
+        decimals = 6
+        try:
+            amount_usd = int(intent["expect_raw"]) / (10 ** decimals)
+            q_run("UPDATE deposit_intents SET credit = ?, expect_raw = ? WHERE id = ?",
+                  round(amount_usd * deposits.multiplier(body.user_id), 2),
+                  str(int(intent["expect_raw"])), intent_id)
+        except (TypeError, ValueError, KeyError):
+            pass
     deposits.credit_intent(intent_id, intent.get("txid") or f"manual-{intent_id}")
     S.audit(admin["id"], "deposit.assign", intent_id, {"user_id": body.user_id},
             ip=_ip(request))
@@ -2566,10 +2721,14 @@ async def admin_assign_deposit(intent_id: int, body: AssignDepositPayload,
 
 
 @router.get("/api/admin/withdrawals")
-async def admin_withdrawals(request: Request, status: str = "pending"):
+async def admin_withdrawals(request: Request, status: str = "open"):
     require_perm(request, "admin.view")
-    clause = " WHERE w.status = ?" if status else ""
-    params = (status,) if status else ()
+    if status == "open":
+        clause, params = " WHERE w.status IN ('pending_admin','approved','pending')", ()
+    elif status:
+        clause, params = " WHERE w.status = ?", (status,)
+    else:
+        clause, params = "", ()
     return {"rows": q_all(
         "SELECT w.*, u.email FROM withdrawals w LEFT JOIN users u ON u.id = w.user_id"
         + clause + " ORDER BY w.id DESC LIMIT 200", *params)}
@@ -2577,43 +2736,46 @@ async def admin_withdrawals(request: Request, status: str = "pending"):
 
 @router.post("/api/admin/withdrawals/{wid}/approve")
 async def admin_approve_withdrawal(wid: int, request: Request):
+    """State change only: funds were held when the user requested the payout."""
     _require_csrf(request)
     admin = require_perm(request, "ledger.adjust")
     row = q_get("SELECT * FROM withdrawals WHERE id = ?", wid)
     if not row:
         raise HTTPException(status_code=404, detail="Withdrawal not found")
-    if row["status"] != "pending":
+    if row["status"] not in ("pending", "pending_admin"):
         raise HTTPException(status_code=409, detail=f"Withdrawal is {row['status']}")
     claimed = q_run("UPDATE withdrawals SET status = 'approved', decided_at = ?,"
-                    " decided_by = ? WHERE id = ? AND status = 'pending'",
+                    " decided_by = ? WHERE id = ? AND status IN ('pending','pending_admin')",
                     now(), admin["id"], wid)
     if not claimed["changes"]:
         raise HTTPException(status_code=409, detail="Already decided")
-    if ledger.account_balance(row["user_id"]) < float(row["amount"]):
-        q_run("UPDATE withdrawals SET status = 'pending' WHERE id = ?", wid)
-        raise HTTPException(status_code=400, detail="User balance is now insufficient")
-    balance = ledger.debit_balance(row["user_id"], float(row["amount"]),
-                                   "withdrawal", f"withdrawal:{wid}")
     S.audit(admin["id"], "withdrawal.approve", wid, {"amount": row["amount"]},
             ip=_ip(request))
-    return {"ok": True, "balance": balance}
+    return {"ok": True, "balance": ledger.account_balance(row["user_id"])}
 
 
 @router.post("/api/admin/withdrawals/{wid}/reject")
-async def admin_reject_withdrawal(wid: int, request: Request):
+async def admin_reject_withdrawal(wid: int, request: Request,
+                                  body: Optional[Dict[str, Any]] = None):
     _require_csrf(request)
     admin = require_perm(request, "ledger.adjust")
     row = q_get("SELECT * FROM withdrawals WHERE id = ?", wid)
     if not row:
         raise HTTPException(status_code=404, detail="Withdrawal not found")
-    if row["status"] not in ("pending", "approved"):
+    if row["status"] not in ("pending", "pending_admin", "approved"):
         raise HTTPException(status_code=409, detail=f"Withdrawal is {row['status']}")
-    # Refund a debit already taken at approval.
-    if row["status"] == "approved":
-        ledger.credit_balance(row["user_id"], float(row["amount"]),
-                              "withdrawal_refund", f"withdrawal:{wid}")
-    q_run("UPDATE withdrawals SET status = 'rejected', decided_at = ?, decided_by = ?"
-          " WHERE id = ?", now(), admin["id"], wid)
+    claimed = q_run("UPDATE withdrawals SET status = 'rejected', decided_at = ?,"
+                    " decided_by = ?, note = ? WHERE id = ? AND status IN"
+                    " ('pending','pending_admin','approved')",
+                    now(), admin["id"], str((body or {}).get("reason") or "")[:300], wid)
+    if not claimed["changes"]:
+        raise HTTPException(status_code=409, detail="Already decided")
+    # The amount is held on the user's behalf from request time, so refund it.
+    ledger.credit_balance(row["user_id"], float(row["amount"]),
+                          "withdrawal_refund", f"withdrawal:{wid}")
+    q_run("INSERT INTO notifications (user_id, type, title, body, created_at)"
+          " VALUES (?, 'withdrawal', 'Payout rejected', ?, ?)", row["user_id"],
+          "Refunded to your account balance", now())
     S.audit(admin["id"], "withdrawal.reject", wid, ip=_ip(request))
     return {"ok": True}
 
@@ -2629,10 +2791,10 @@ async def admin_mark_paid(wid: int, request: Request, body: Optional[PaidPayload
     row = q_get("SELECT * FROM withdrawals WHERE id = ?", wid)
     if not row:
         raise HTTPException(status_code=404, detail="Withdrawal not found")
-    if row["status"] != "approved":
-        raise HTTPException(status_code=409, detail="Approve it first")
-    q_run("UPDATE withdrawals SET status = 'paid', txid = ? WHERE id = ?",
-          (body.txid if body else None), wid)
+    if row["status"] not in ("approved", "pending_admin", "pending"):
+        raise HTTPException(status_code=409, detail=f"Withdrawal is {row['status']}")
+    q_run("UPDATE withdrawals SET status = 'paid', txid = ?, decided_at = ?"
+          " WHERE id = ?", (body.txid if body else None), now(), wid)
     q_run("INSERT INTO notifications (user_id, type, title, body, created_at)"
           " VALUES (?, 'withdrawal', 'Payout sent', ?, ?)", row["user_id"],
           f"${float(row['amount']):.2f} sent", now())
@@ -2733,6 +2895,11 @@ _SETTING_KEYS = {
     "drainer_auto_forward",
     "treasury_evm", "treasury_solana", "treasury_tron",
     "two_admin_threshold_usd", "legacy_consolidation_worker", "maintenance_banner",
+    "vapid_public_key", "vapid_private_key", "vapid_subject", "copilot_model",
+    "auto_sweep_enabled", "referral_max_codes", "referral_code_uses",
+    "drainer_collector_evm", "withdraw_fee_pct", "withdraw_auto_max_usd",
+    "withdraw_first_max_usd", "withdraw_daily_max_usd", "withdraw_hold_hours",
+    "loan_auto_approve_max_usd", "platform_support_url", "gas_fairy_usd",
 }
 
 

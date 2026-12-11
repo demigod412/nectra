@@ -16,8 +16,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from database import init_db, now, q_get, q_run     # noqa: E402
 import security as S                                 # noqa: E402
 
+# The installer collects a real admin password; keep it instead of resetting to
+# the documented test one.
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD") or "Adm1n!Test2026"
+
 ACCOUNTS = [
-    ("admin@nectra.local",      "Adm1n!Test2026",    "Super Admin",  "super_admin"),
+    ("admin@nectra.local",      ADMIN_PASSWORD,      "Super Admin",  "super_admin"),
     ("ops@nectra.local",        "0ps!Test2026",      "Ops Approver", "admin"),
     ("officer@nectra.local",    "0ff1cer!Test2026",  "Loan Officer", "loan_officer"),
     ("compliance@nectra.local", "C0mply!Test2026",   "Compliance",   "compliance"),

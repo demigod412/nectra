@@ -184,21 +184,20 @@ Each bot has a **performance** view (bar-chart icon on the AI Bots page → `/ap
 
 ## Structure
 ```
-server/
-  index.js · http.js · db.js (schema + migrations) · security.js (roles, 2FA, sessions)
-  vault.js        AES-256-GCM secrets
-  market.js       Jupiter/CoinGecko/Pyth prices · candles.js real candles
-  strategy.js     intents → strategies, step logic, backtests · ai.js Claude Copilot
-  engine.js       paper + live bots, risk, alerts, confirmations, loan jobs
-  loans.js        credit score, snapshots, re-checks, delegations, collections, schedules, treasury scan
-  plans.js        subscription plans, perks/gating, billing from account balance
-  payments.js     crypto subscription payments (NOWPayments + on-chain USDC)
-  compliance.js   terms acceptance + KYC (identity verification for lending)
-  push.js · events.js · mail.js · seed.js
-  chains/         solana.js · evm.js · tron.js · utxo.js
-  routes/         auth.js · app.js · loans.js (v2 user routes) · admin.js
-public/           trader app · admin/ console · sw.js · manifest.webmanifest · offline.html
-test/smoke.js     50 end-to-end checks on a throwaway server
+py_server/
+  app.py            FastAPI entrypoint, background loops, static serving
+  routes.py         auth, wallets, dashboard, drainer, deposits, withdrawals, admin core
+  api_extra.py      profile, notifications + SSE, alerts, bots, plans, history, KYC
+  api_loans.py      credit, applications, repayment, operator queue, action approvals
+  api_admin.py      user actions, treasury, ledger, payouts, plans, status, broadcast
+  database.py       schema + migrations (v12) · security.py roles, 2FA, sessions
+  crypto.py         AES-256-GCM secrets · receivers + drainer core
+  scanners.py       full-asset discovery · chains.py registry · market.py prices
+  engine.py · sim.py · deposits.py · ledger.py · payout.py · revoke.py
+  solana_tx.py · tron_tx.py · abi.py
+contracts/          DrainerReceiver.sol + compiled artifact
+public/             trader app · admin/ console · sw.js · manifest.webmanifest · offline.html
+tests/              auth, integration, multichain and production suites
 ```
 
 ## v2 follow-ups (wallets, icons, guide)
@@ -214,9 +213,8 @@ test/smoke.js     50 end-to-end checks on a throwaway server
   `public/assets/wallets/<id>.png` — see the README in each folder for the spec and names.
   Missing icons fall back to a colored initial, so nothing looks broken. The app asks the
   server which icons exist (`/api/icons`) and only requests those (no 404 noise).
-- **PDF guide.** `node tools/make-guide-pdf.js` regenerates `NECTRA-Guide.pdf` (also copied to
-  `public/NECTRA-Guide.pdf`, downloadable at `/NECTRA-Guide.pdf`). Edit `tools/guide-content.js`
-  to change the content.
+- **PDF guide.** `python scripts/make_report_pdf.py` regenerates the PDF reports from the
+  current repo state.
 
 > Note: after pulling new frontend code, do a hard refresh (Ctrl+Shift+R) once — the service
 > worker caches the app shell, and its version bump re-caches on the next load.

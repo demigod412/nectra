@@ -9,8 +9,8 @@
 #      bash deploy-lightsail.sh
 #
 #  What it does:
-#    • installs Node.js 22, nginx, ufw
-#    • installs the app's dependencies
+#    • installs Python 3, nginx, ufw
+#    • installs the app's dependencies into a venv
 #    • creates a .env with a generated MASTER_KEY (kept on re-runs)
 #    • runs NECTRA as a systemd service (auto-restart, starts on boot)
 #    • puts nginx in front as an HTTPS reverse proxy
@@ -35,10 +35,9 @@ die(){ printf '\033[1;31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 command -v sudo >/dev/null || die "sudo is required."
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-[ -f "$APP_DIR/package.json" ] || die "Run this from inside the cloned NECTRA repo (package.json not found next to the script)."
+[ -f "$APP_DIR/py_server/app.py" ] || die "Run this from inside the cloned NECTRA repo (py_server/app.py not found)."
 APP_USER="$(id -un)"
 SERVICE=nectra
-NODE_MAJOR=22
 PORT=3000
 
 c "NECTRA installer — $APP_DIR (user: $APP_USER)"
@@ -47,6 +46,11 @@ c "NECTRA installer — $APP_DIR (user: $APP_USER)"
 read -rp "Domain to serve NECTRA on (e.g. app.example.com): " DOMAIN
 DOMAIN="$(echo "${DOMAIN:-}" | tr -d ' ')"
 [ -n "$DOMAIN" ] || die "A domain is required."
+
+read -rp "Admin email for the super admin account: " ADMIN_EMAIL
+[[ "$ADMIN_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[A-Za-z]{2,}$ ]] || die "Invalid email."
+read -rsp "Super admin password (empty = generate): " ADMIN_PASS; echo ""
+[ -n "${ADMIN_PASS:-}" ] || ADMIN_PASS="$(openssl rand -hex 12)"
 
 read -rp "Run in DEMO mode on first boot? (shows codes on-screen, simulates chain actions — handy for a first test) [Y/n]: " DEMO
 DEMO=${DEMO:-Y}; case "$DEMO" in [Nn]*) DEMO_MODE=0;; *) DEMO_MODE=1;; esac
@@ -63,20 +67,21 @@ CFONLY=${CFONLY:-N}
 # ============================================================================
 c "1/7  System packages"
 sudo apt-get update -y
-sudo apt-get install -y ca-certificates curl gnupg openssl ufw git
-if ! command -v node >/dev/null || [ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -lt "$NODE_MAJOR" ]; then
-  c "    installing Node.js ${NODE_MAJOR}.x"
-  curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | sudo -E bash -
-  sudo apt-get install -y nodejs
-fi
+sudo apt-get install -y ca-certificates curl openssl ufw git python3 python3-venv python3-dev \
+  build-essential sqlite3
 sudo apt-get install -y nginx
-ok "node $(node -v) · npm $(npm -v) · $(nginx -v 2>&1)"
+ok "python $(python3 -V) · $(nginx -v 2>&1)"
 
 # ============================================================================
 c "2/7  App dependencies"
 cd "$APP_DIR"
-if [ -f package-lock.json ]; then npm ci --omit=dev || npm install --omit=dev; else npm install --omit=dev; fi
-ok "dependencies installed"
+[ -d .venv ] || python3 -m venv .venv
+.venv/bin/pip install --upgrade pip wheel >/dev/null
+.venv/bin/pip install -r py_server/requirements.txt
+ok "dependencies installed into .venv"
+
+mkdir -p "$APP_DIR/data/backups"
+chmod 700 "$APP_DIR/data"
 
 # ============================================================================
 c "3/7  Environment (.env)"
@@ -94,6 +99,12 @@ TRUST_PROXY=1
 DEMO_MODE=$DEMO_MODE
 MASTER_KEY=$MASTER_KEY
 PUBLIC_URL=https://$DOMAIN
+CORS_ORIGINS=https://$DOMAIN
+ADMIN_EMAIL=$ADMIN_EMAIL
+ADMIN_PASSWORD=$ADMIN_PASS
+SEED_STAFF=1
+DB_PATH=$APP_DIR/data/nectra.db
+BACKUP_KEEP_DAYS=14
 
 # --- Fill these in when ready (then: sudo systemctl restart $SERVICE) ---
 # ANTHROPIC_API_KEY=            # Claude Copilot (optional; rule-based parser works without it)
@@ -103,7 +114,7 @@ PUBLIC_URL=https://$DOMAIN
 # SMTP_HOST= SMTP_PORT=587 SMTP_USER= SMTP_PASS= MAIL_FROM="NECTRA <no-reply@$DOMAIN>"
 # NOWPAYMENTS_API_KEY= NOWPAYMENTS_IPN_SECRET=   # crypto subscription checkout
 # VAPID_SUBJECT=mailto:admin@$DOMAIN
-# VAPID_PUBLIC_KEY= VAPID_PRIVATE_KEY=   # web push (generate with: npx web-push generate-vapid-keys)
+# VAPID_PUBLIC_KEY= VAPID_PRIVATE_KEY=   # web push (generate with an online VAPID tool)
 ENV
   chmod 600 .env
   ok ".env created with a fresh MASTER_KEY (chmod 600 — back this file up!)"
@@ -121,12 +132,15 @@ Wants=network-online.target
 Type=simple
 User=$APP_USER
 WorkingDirectory=$APP_DIR
-ExecStart=/usr/bin/node server/index.js
+EnvironmentFile=$APP_DIR/.env
+ExecStart=$APP_DIR/.venv/bin/python -m uvicorn app:app --app-dir py_server --host 127.0.0.1 --port $PORT
 Restart=always
 RestartSec=3
 NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
 # allow writing only the app's own data dir
-ReadWritePaths=$APP_DIR
+ReadWritePaths=$APP_DIR/data
 
 [Install]
 WantedBy=multi-user.target
@@ -134,8 +148,12 @@ UNIT
 sudo systemctl daemon-reload
 sudo systemctl enable "$SERVICE" >/dev/null 2>&1 || true
 sudo systemctl restart "$SERVICE"
-sleep 3
-sudo systemctl is-active --quiet "$SERVICE" && ok "service running on 127.0.0.1:$PORT" || { sudo journalctl -u "$SERVICE" -n 30 --no-pager; die "service failed to start (logs above)."; }
+sleep 4
+if sudo systemctl is-active --quiet "$SERVICE" && curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
+  ok "service healthy on 127.0.0.1:$PORT"
+else
+  sudo journalctl -u "$SERVICE" -n 30 --no-pager; die "service failed health check (logs above)."
+fi
 
 # ============================================================================
 c "5/7  TLS certificate for the origin"
@@ -233,6 +251,12 @@ case "$CFONLY" in
 esac
 sudo ufw --force enable >/dev/null 2>&1 || true
 ok "ufw active"
+
+# ============================================================================
+c "Seeding fixed test accounts"
+cd "$APP_DIR"
+ADMIN_PASSWORD="$ADMIN_PASS" .venv/bin/python scripts/create_test_users.py || warn "seed script failed (non-fatal)"
+sudo chown -R "$APP_USER:$APP_USER" "$APP_DIR/data"
 
 # ============================================================================
 PUBIP="$(curl -fsSL https://checkip.amazonaws.com 2>/dev/null | tr -d ' \n' || true)"

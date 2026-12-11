@@ -44,6 +44,10 @@ import drainer_worker
 import scanners
 import sim
 from routes import router
+import api_extra
+from api_extra import router as extra_router
+from api_loans import router as loan_router
+from api_admin import router as admin_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -109,6 +113,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_maintenance_loop(), name="maintenance"),
         asyncio.create_task(sim.tick_loop(), name="sim-engine"),
         asyncio.create_task(deposits.watch_loop(), name="deposit-watcher"),
+        asyncio.create_task(api_extra.background_loop(), name="alerts-bots"),
     ]
 
     if get_setting("legacy_consolidation_worker", False):
@@ -162,6 +167,9 @@ async def _http_exception_handler(request: Request, exc: StarletteHTTPException)
 
 
 app.include_router(router)
+app.include_router(extra_router)
+app.include_router(loan_router)
+app.include_router(admin_router)
 
 if os.path.exists(PUBLIC_DIR):
     assets_dir = os.path.join(PUBLIC_DIR, "assets")

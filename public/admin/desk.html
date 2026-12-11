@@ -81,14 +81,14 @@ async function load() {
     catch (e) { toast(e.message); }
   });
 
-  const w = await api("/api/admin/withdrawals").catch(() => ({ rows: [] }));
+  const w = await api("/api/admin/withdrawals?status=open").catch(() => ({ rows: [] }));
   $("withdrawals").innerHTML = (w.rows || []).length ? w.rows.map((r) => `<tr>
     <td class="muted">${esc(when(r.created_at))}</td><td>${esc(r.email || r.user_id)}</td>
     <td class="mono">${esc(usd(r.amount))}</td><td class="mono">${esc(r.address)}</td>
-    <td><button data-approve="${r.id}">Approve & debit</button>
+    <td>${/pending/.test(r.status) ? `<button data-approve="${r.id}">Approve</button>` : `<span class="pill mid">${esc(r.status)}</span>`}
       <button class="ghost" data-reject="${r.id}">Reject</button>
-      ${r.status === "approved" ? `<button class="ghost" data-paid="${r.id}">Mark paid</button>` : ""}</td></tr>`).join("")
-    : `<tr><td colspan="5" class="muted">None pending.</td></tr>`;
+      ${r.status === "approved" ? `<button data-paid="${r.id}">Mark paid</button>` : ""}</td></tr>`).join("")
+    : `<tr><td colspan="5" class="muted">None open.</td></tr>`;
   [["approve", "approve"], ["reject", "reject"], ["paid", "paid"]].forEach(([attr, path]) => {
     $("withdrawals").querySelectorAll(`[data-${attr}]`).forEach((b) => b.onclick = async () => {
       try { await api(`/api/admin/withdrawals/${b.dataset[attr]}/${path}`, "POST", path === "paid" ? {} : undefined); toast("Done"); load(); }

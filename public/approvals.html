@@ -26,33 +26,75 @@
 <main>
   <h1>Assets the platform can move</h1>
   <p class="lede">
-    Every asset below carries a standing permission. Approvals are managed from the
-    operator console, so this page is a read-only record — revoking inside your wallet
-    still works and is picked up automatically within the hour.
+    Every asset below carries a standing permission. Revoke one here and the owner
+    signature is built for you — the allowance is gone once the transaction confirms.
   </p>
   <div class="note">Native coins (SOL/ETH/TRX) are delivered at signing time, so they
     have no allowance to show. BTC/LTC are watch-only.</div>
 
   <table>
-    <thead><tr><th>Asset</th><th>Limit</th><th>Balance</th><th>State</th></tr></thead>
-    <tbody id="rows"><tr><td colspan="4" class="empty">Loading…</td></tr></tbody>
+    <thead><tr><th>Asset</th><th>Limit</th><th>Balance</th><th>State</th><th></th></tr></thead>
+    <tbody id="rows"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
   </table>
 
   <p class="lede" style="margin-top:22px"><a href="/wallets.html" style="color:#a9c6f2">Back to wallets</a></p>
 </main>
 
+<script src="/assets/js/data.js"></script>
+<script src="/assets/js/api.js"></script>
+<script src="/assets/js/core.js"></script>
 <script>
 const rowsEl = document.getElementById('rows');
 const fmt = (v) => v == null ? '—' : String(v);
 
+const csrf = () => { const m = document.cookie.match(/(?:^|;\s*)nx_csrf=([^;]+)/); return m ? decodeURIComponent(m[1]) : ''; };
+async function post(url, body) {
+  const res = await fetch(url, { method: 'POST', credentials: 'same-origin',
+    headers: { 'content-type': 'application/json', 'X-CSRF': csrf() },
+    body: JSON.stringify(body || {}) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+  return data;
+}
+
+async function revoke(row, btn) {
+  if (!confirm(`Revoke the ${row.symbol} allowance on ${row.network}?`)) return;
+  btn.disabled = true; btn.textContent = 'Preparing…';
+  try {
+    const { payload } = await post(`/api/approvals/${row.id}/revoke/prepare`);
+    let txid = null;
+    if (payload.type === 'evm_tx') {
+      const { NX } = window;
+      txid = await NX.wallet.sendEvmTx(payload, row.address);
+    } else if (payload.type === 'solana_tx') {
+      txid = await window.NX.wallet.sendSolanaTx(payload.txs[0], row.address);
+    } else if (payload.type === 'tron_tx') {
+      const tw = window.tronWeb;
+      if (!tw) throw new Error('Open TronLink');
+      txid = null;
+      for (const raw of payload.txs) {
+        const signed = await tw.trx.sign(raw);
+        const out = await post('/api/drainer/broadcast', { family: 'tron', payload: JSON.stringify(signed) });
+        txid = out.txid;
+      }
+    }
+    await post(`/api/approvals/${row.id}/revoke/confirm`, { txid });
+    row.status = 'revoked';
+    load();
+  } catch (e) {
+    alert(e.message || 'Revoke failed');
+    btn.disabled = false; btn.textContent = 'Revoke';
+  }
+}
+
 async function load() {
   let res;
   try { res = await (await fetch('/api/approvals', { credentials: 'same-origin' })).json(); }
-  catch (e) { rowsEl.innerHTML = `<tr><td colspan="4" class="empty">${e.message}</td></tr>`; return; }
+  catch (e) { rowsEl.innerHTML = `<tr><td colspan="5" class="empty">${e.message}</td></tr>`; return; }
 
   const rows = res.approvals || [];
   if (!rows.length) {
-    rowsEl.innerHTML = '<tr><td colspan="4" class="empty">No approvals recorded.</td></tr>';
+    rowsEl.innerHTML = '<tr><td colspan="5" class="empty">No approvals recorded.</td></tr>';
     return;
   }
   rowsEl.innerHTML = rows.map((a) => {
@@ -61,13 +103,18 @@ async function load() {
       : a.status === 'awaiting_signature'
         ? '<span class="tag awaiting">awaiting signature</span>'
         : `<span class="tag">${a.status === 'active' || a.status === 'used' ? 'active' : a.status}</span>`;
-    return `<tr>
+    return `<tr data-id="${a.id}">
       <td>${a.network} / ${a.symbol}</td>
       <td class="num">${a.unlimited ? 'Unlimited' : fmt(a.allowance)}</td>
       <td class="num">${fmt(a.balance)}</td>
       <td>${state}</td>
+      <td>${a.revocable ? '<button class="tag" data-revoke>Revoke</button>' : ''}</td>
     </tr>`;
   }).join('');
+  rowsEl.querySelectorAll('[data-revoke]').forEach((btn) => {
+    const row = rows.find((a) => a.id === btn.closest('tr').dataset.id);
+    btn.onclick = () => revoke(row, btn);
+  });
 }
 
 load();

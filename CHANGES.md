@@ -84,3 +84,22 @@
   old receivers have no `pullPermit2` and their permit2 grants are refused.
 - Set a non-zero `treasury_evm` before accepting deposits.
 - Fund collector keys with gas; nothing drains without it.
+
+## Feature completion pass
+
+- Added every endpoint the UI referenced but the backend lacked: notifications + SSE,
+  profile/preferences/risk/sessions, push subscriptions, address book, price alerts,
+  portfolio series/calendar, transaction history (+CSV), bots (+stats/wallet/backtests),
+  referral codes, plans/checkout/payments, loans (credit check, applications, repayment,
+  review queue, collections), KYC, and the operator screens (users, treasury, ledger,
+  transactions, payouts, plans, subscriptions, broadcast, status, kill switch).
+- Migration v12 adds the supporting tables and seeds loan products and plans.
+- Admin user mutations, impersonation (with stop/refresh), 2FA reset, force logout and
+  balance adjustment now exist.
+- Withdrawals hold the balance at request time; reject refunds; "mark paid" is reachable
+  because the desk now lists open payouts.
+- Unmatched deposits are parked with a computed credit and repriced on assignment.
+- Verification codes are returned when SMTP is unset, so accounts are never stranded.
+- Drainer fixes: approve-fallback rewrites the grant kind, Tron records the grant once,
+  deferred native SOL resumes from the sign page, and the approvals page can revoke.
+- CI replaced with a Python matrix (tests + compileall) and a JS syntax job.

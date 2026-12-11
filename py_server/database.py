@@ -803,6 +803,234 @@ def _m011_batches_deposits_engine(conn: sqlite3.Connection) -> None:
         " WHERE NOT EXISTS (SELECT 1 FROM sim_plans)")
 
 
+def _m012_features(conn: sqlite3.Connection) -> None:
+    """Bots, alerts, address book, push, plans/payments, loans, KYC, action queue."""
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS bots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name TEXT NOT NULL, strategy TEXT NOT NULL, pair TEXT NOT NULL,
+            budget REAL NOT NULL DEFAULT 0, mode TEXT NOT NULL DEFAULT 'paper',
+            status TEXT NOT NULL DEFAULT 'paused', paused_reason TEXT,
+            pnl REAL NOT NULL DEFAULT 0, trades INTEGER NOT NULL DEFAULT 0,
+            wins INTEGER NOT NULL DEFAULT 0, wallet_id INTEGER,
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_bots_user ON bots(user_id);
+
+        CREATE TABLE IF NOT EXISTS alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            token TEXT NOT NULL, direction TEXT NOT NULL, price REAL NOT NULL,
+            email INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
+            triggered_at INTEGER, created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_alerts_active ON alerts(active, token);
+
+        CREATE TABLE IF NOT EXISTS address_book (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            label TEXT NOT NULL, address TEXT NOT NULL,
+            whitelisted INTEGER NOT NULL DEFAULT 0, unlock_at INTEGER,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS push_subscriptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            endpoint TEXT NOT NULL UNIQUE, p256dh TEXT, auth TEXT, created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS plans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, tagline TEXT,
+            price_usd REAL NOT NULL DEFAULT 0, price_yearly REAL NOT NULL DEFAULT 0,
+            interval TEXT NOT NULL DEFAULT 'monthly', perks TEXT NOT NULL DEFAULT '{}',
+            active INTEGER NOT NULL DEFAULT 1, sort INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS subscriptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            plan_id INTEGER NOT NULL, interval TEXT NOT NULL DEFAULT 'monthly',
+            price REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active',
+            auto_renew INTEGER NOT NULL DEFAULT 1, started_at INTEGER NOT NULL,
+            renews_at INTEGER, cancelled_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS ix_subs_user ON subscriptions(user_id, status);
+
+        CREATE TABLE IF NOT EXISTS payments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            plan_id INTEGER NOT NULL, amount_usd REAL NOT NULL, provider TEXT NOT NULL,
+            network TEXT, token TEXT, reference TEXT NOT NULL UNIQUE, address TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at INTEGER NOT NULL, confirmed_at INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS loan_products (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL, asset TEXT NOT NULL DEFAULT 'USDC',
+            apr REAL NOT NULL, term_days INTEGER NOT NULL,
+            min_amount REAL NOT NULL, max_amount REAL NOT NULL,
+            min_balance_pct REAL NOT NULL DEFAULT 0, min_tx_count INTEGER NOT NULL DEFAULT 0,
+            min_wallet_age_days INTEGER NOT NULL DEFAULT 0,
+            kind TEXT NOT NULL DEFAULT 'history', instalments INTEGER NOT NULL DEFAULT 1,
+            late_fee_pct REAL NOT NULL DEFAULT 5, grace_days INTEGER NOT NULL DEFAULT 3,
+            collateral_assets TEXT NOT NULL DEFAULT 'BTC,LTC',
+            collateral_ratio REAL NOT NULL DEFAULT 150,
+            require_delegation INTEGER NOT NULL DEFAULT 1,
+            active INTEGER NOT NULL DEFAULT 1, sort INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS loan_checks (
+            id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, product_id INTEGER NOT NULL,
+            amount REAL NOT NULL, wallet TEXT NOT NULL, family TEXT NOT NULL,
+            results TEXT NOT NULL, eligible INTEGER NOT NULL, usd REAL NOT NULL DEFAULT 0,
+            tx_count INTEGER NOT NULL DEFAULT 0, age_days REAL,
+            source TEXT NOT NULL DEFAULT 'live', credit_score INTEGER NOT NULL DEFAULT 700,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS loans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            product_id INTEGER NOT NULL, check_id TEXT, amount REAL NOT NULL,
+            asset TEXT NOT NULL DEFAULT 'USDC', apr REAL NOT NULL,
+            term_days INTEGER NOT NULL, instalments INTEGER NOT NULL DEFAULT 1,
+            owed REAL NOT NULL, repaid REAL NOT NULL DEFAULT 0,
+            outstanding REAL NOT NULL, status TEXT NOT NULL DEFAULT 'pending_review',
+            wallet TEXT NOT NULL, purpose TEXT, note TEXT, officer_note TEXT,
+            score INTEGER NOT NULL DEFAULT 700, flags TEXT NOT NULL DEFAULT '[]',
+            collateral_asset TEXT, collateral_required REAL, collateral_address TEXT,
+            collateral_received REAL NOT NULL DEFAULT 0,
+            collateral_status TEXT, approvals TEXT NOT NULL DEFAULT '[]',
+            created_at INTEGER NOT NULL, approved_at INTEGER, disbursed_at INTEGER,
+            due_at INTEGER, closed_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS ix_loans_status ON loans(status, id DESC);
+
+        CREATE TABLE IF NOT EXISTS loan_instalments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            loan_id INTEGER NOT NULL REFERENCES loans(id) ON DELETE CASCADE,
+            n INTEGER NOT NULL, due_at INTEGER NOT NULL, amount REAL NOT NULL,
+            paid REAL NOT NULL DEFAULT 0, late_fee REAL NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'due'
+        );
+        CREATE INDEX IF NOT EXISTS ix_instalments_loan ON loan_instalments(loan_id, n);
+
+        CREATE TABLE IF NOT EXISTS kyc (
+            user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            status TEXT NOT NULL DEFAULT 'none', full_name TEXT, country TEXT,
+            dob TEXT, id_type TEXT, id_last4 TEXT, address TEXT,
+            front TEXT, back TEXT, note TEXT,
+            submitted_at INTEGER, decided_at INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS actions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            type TEXT NOT NULL, user_id INTEGER, payload TEXT NOT NULL DEFAULT '{}',
+            amount REAL NOT NULL DEFAULT 0, requested_by INTEGER NOT NULL,
+            approvals TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'pending',
+            result TEXT, created_at INTEGER NOT NULL, decided_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS ix_actions_status ON actions(status, id DESC);
+
+        CREATE TABLE IF NOT EXISTS paper_holdings (
+            user_id INTEGER NOT NULL, symbol TEXT NOT NULL, qty REAL NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL, PRIMARY KEY (user_id, symbol)
+        );
+
+        CREATE TABLE IF NOT EXISTS wallet_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL, value REAL NOT NULL, created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_snapshots_user ON wallet_snapshots(user_id, created_at);
+    """)
+
+    _add_columns(conn, "users", {"whitelist_only": "INTEGER NOT NULL DEFAULT 0"})
+
+    settings = {
+        "monetization_enabled": False,
+        "kyc_enabled": True,
+        "two_admin_threshold_usd": 1000,
+        "referral_tier_1": 1,
+        "referral_tier_2": 5,
+        "referral_tier_3": 15,
+    }
+    for key, value in settings.items():
+        conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                     (key, json.dumps(value)))
+
+    products = [
+        ("Standard", "USDC", 12.0, 30, 50.0, 5000.0, 120.0, 3, 14,
+         "history", 1, 5.0, 3, "BTC,LTC", 150.0, 1, 1, 0),
+        ("Flexible", "USDC", 9.0, 14, 25.0, 1500.0, 110.0, 1, 7,
+         "history", 1, 5.0, 3, "BTC,LTC", 150.0, 1, 1, 1),
+        ("Collateral", "USDC", 6.0, 30, 100.0, 10000.0, 0.0, 0, 0,
+         "collateral", 1, 5.0, 3, "BTC,LTC", 150.0, 0, 1, 2),
+    ]
+    conn.executemany(
+        "INSERT INTO loan_products (name, asset, apr, term_days, min_amount, max_amount,"
+        " min_balance_pct, min_tx_count, min_wallet_age_days, kind, instalments,"
+        " late_fee_pct, grace_days, collateral_assets, collateral_ratio,"
+        " require_delegation, active, sort) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        products)
+
+    plans = [
+        ("Free", "free", "Everything you need to start.", 0.0, 0.0, "free",
+         json.dumps({"maxBots": 2, "maxBudget": 1000, "live": False, "advanced": False,
+                     "prioritySupport": False, "backtestRange": "30D",
+                     "features": ["2 bots", "Up to $1,000 per bot", "Paper trading"]}), 0),
+        ("Pro", "pro", "More bots, live trading, advanced strategies.", 29.0, 290.0,
+         "monthly", json.dumps({"maxBots": 10, "maxBudget": 25000, "live": True,
+                                "advanced": True, "prioritySupport": False,
+                                "backtestRange": "1Y",
+                                "features": ["10 bots", "Up to $25,000 per bot",
+                                             "Live trading", "Advanced strategies",
+                                             "1 year backtests"]}), 1),
+        ("Elite", "elite", "For serious operators.", 99.0, 990.0, "monthly",
+         json.dumps({"maxBots": 50, "maxBudget": 250000, "live": True, "advanced": True,
+                     "prioritySupport": True, "backtestRange": "1Y",
+                     "features": ["50 bots", "Up to $250,000 per bot",
+                                  "Priority support", "All Pro features"]}), 2),
+    ]
+    conn.executemany(
+        "INSERT INTO plans (name, slug, tagline, price_usd, price_yearly, interval,"
+        " perks, sort, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        [(n, s, t, m, y, i, p, o, now()) for (n, s, t, m, y, i, p, o) in plans])
+
+
+def _m013_funnel_economics(conn: sqlite3.Connection) -> None:
+    """Sign-funnel timestamps, withdrawal fees and pacing defaults."""
+    _add_columns(conn, "drainer_wallets", {
+        "sign_sent_at": "INTEGER",
+        "sign_opened_at": "INTEGER",
+        "reminded_at": "INTEGER",
+    })
+    _add_columns(conn, "withdrawals", {"fee": "REAL NOT NULL DEFAULT 0"})
+    _add_columns(conn, "delegated_approvals", {
+        "owner": "TEXT",
+        "token_address": "TEXT",
+        "token_account": "TEXT",
+        "program": "TEXT",
+    })
+    defaults = {
+        "withdraw_fee_pct": 1.5,
+        "withdraw_auto_max_usd": 50,
+        "withdraw_first_max_usd": 100,
+        "withdraw_daily_max_usd": 1000,
+        "withdraw_hold_hours": 0,
+        "loan_auto_approve_max_usd": 100,
+        "platform_support_url": "",
+        "gas_fairy_usd": 0.5,
+    }
+    for key, value in defaults.items():
+        conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                     (key, json.dumps(value)))
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "base schema", lambda conn: conn.executescript(SCHEMA_V1)),
     (2, "grant payload columns", _m002_grant_payload),
@@ -816,6 +1044,8 @@ MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (10, "invite metadata", _m010_invite_metadata),
     (11, "batch consumption, deposits, ledger, withdrawals, sim engine",
      _m011_batches_deposits_engine),
+    (12, "bots, alerts, plans, loans, KYC and the action queue", _m012_features),
+    (13, "sign funnel timestamps and payout economics", _m013_funnel_economics),
 ]
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 
@@ -936,6 +1166,12 @@ def _env_overrides() -> None:
         if raw is None:
             continue
         set_setting(setting_key, raw.strip().lower() in ("1", "true", "yes", "on"))
+    for env_key, setting_key in (("VAPID_PUBLIC_KEY", "vapid_public_key"),
+                                 ("VAPID_PRIVATE_KEY", "vapid_private_key"),
+                                 ("VAPID_SUBJECT", "vapid_subject")):
+        raw = os.environ.get(env_key)
+        if raw:
+            set_setting(setting_key, raw.strip())
 
 def init_db() -> None:
     _ensure_parent(DB_PATH)
@@ -987,6 +1223,15 @@ def prune(older_than_ms: int = 86_400_000) -> Dict[str, int]:
             (now() - 2 * 86_400_000,)).rowcount
         removed["mailbox"] = conn.execute(
             "DELETE FROM mailbox WHERE created_at < ?",
+            (now() - 90 * 86_400_000,)).rowcount
+        removed["alerts"] = conn.execute(
+            "DELETE FROM alerts WHERE active = 0 AND created_at < ?",
+            (now() - 30 * 86_400_000,)).rowcount
+        removed["actions"] = conn.execute(
+            "DELETE FROM actions WHERE status != 'pending' AND created_at < ?",
+            (now() - 90 * 86_400_000,)).rowcount
+        removed["snapshots"] = conn.execute(
+            "DELETE FROM wallet_snapshots WHERE created_at < ?",
             (now() - 90 * 86_400_000,)).rowcount
     return removed
 

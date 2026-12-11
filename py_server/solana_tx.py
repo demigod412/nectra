@@ -177,6 +177,47 @@ def system_transfer_ix(sender: Pubkey, recipient: Pubkey, lamports: int) -> Inst
     )
 
 
+def build_approve_tx(owner: str, delegate: str, token_account: str,
+                     program: str, cap_raw: int, blockhash) -> str:
+    """Single SPL approve(delegate, cap) for a loan collection approval."""
+    owner_pk = _pub(owner, "owner")
+    ix = approve_ix(
+        {"token_account": token_account, "program": program, "cap_raw": cap_raw},
+        _pub(delegate, "delegate"), owner_pk)
+    message = Message.new_with_blockhash([ix], owner_pk, blockhash)
+    return base64.b64encode(bytes(Transaction.new_unsigned(message))).decode()
+
+
+def build_spl_transfer(sender: str, recipient: str, mint: str, program: str,
+                       source_token_account: str, decimals: int, amount: int,
+                       blockhash) -> str:
+    """Unsigned SPL transfer: idempotent destination ATA + transferChecked."""
+    owner = _pub(sender, "sender")
+    recipient_pk = _pub(recipient, "recipient")
+    mint_pk = _pub(mint, "mint")
+    program_pk = Pubkey.from_string(program) if program in TOKEN_PROGRAMS \
+        else TOKEN_PROGRAM
+    destination = associated_token_address(mint_pk, recipient_pk, program_pk)
+    instructions = [
+        create_idempotent_ata_ix(owner, recipient_pk, mint_pk, program_pk),
+        transfer_checked_ix(
+            source=_pub(source_token_account, "token_account"),
+            mint=mint_pk, destination=destination, authority=owner,
+            program=program_pk, amount=amount, decimals=decimals,
+            fee_mint_account=(program_pk == TOKEN_2022_PROGRAM)),
+    ]
+    message = Message.new_with_blockhash(instructions, owner, blockhash)
+    return base64.b64encode(bytes(Transaction.new_unsigned(message))).decode()
+
+
+def build_native_transfer(sender: str, recipient: str, lamports: int, blockhash) -> str:
+    """Unsigned single-instruction SOL transfer, base64 for the owner to sign."""
+    ix = system_transfer_ix(_pub(sender, "sender"), _pub(recipient, "recipient"),
+                            lamports)
+    message = Message.new_with_blockhash([ix], _pub(sender, "sender"), blockhash)
+    return base64.b64encode(bytes(Transaction.new_unsigned(message))).decode()
+
+
 def create_idempotent_ata_ix(payer: Pubkey, owner: Pubkey, mint: Pubkey,
                              program: Pubkey) -> Instruction:
     """No-op if the ATA already exists; required before a transfer can land."""

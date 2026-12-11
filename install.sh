@@ -251,7 +251,8 @@ ufw --force enable >/dev/null 2>&1 || true
 # ---------------------------------------------------------------- seed
 sleep 3
 if [ "$SEED_TEST" = "1" ]; then
-  sudo -u "$APP_USER" "$INSTALL_DIR/.venv/bin/python" "$INSTALL_DIR/scripts/create_test_users.py" || true
+  sudo -u "$APP_USER" env ADMIN_PASSWORD="$ADMIN_PASS" \
+    "$INSTALL_DIR/.venv/bin/python" "$INSTALL_DIR/scripts/create_test_users.py" || true
 fi
 
 if ! systemctl is-active --quiet nectra; then

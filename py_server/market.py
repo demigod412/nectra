@@ -91,6 +91,16 @@ def get_tokens() -> list:
             for sym, px in PRICES.items() if not sym.startswith("W")]
 
 
+def token(symbol: str):
+    """One token row, or None when the symbol is unknown."""
+    s = (symbol or "").upper()
+    if s in _STABLES:
+        return {"sym": s, "name": TOKEN_NAMES.get(s, s), "price": 1.0, "ch": 0.0}
+    if s not in PRICES:
+        return None
+    return {"sym": s, "name": TOKEN_NAMES.get(s, s), "price": PRICES[s], "ch": 0.0}
+
+
 def get_series(symbol: str, range_: str = "24h") -> list:
     """
     Deterministic synthetic sparkline around the live price. The dedicated

@@ -37,7 +37,7 @@ PERMS: Dict[str, list] = {
     "loans.disburse":    ["admin", "super_admin"],
     "loans.collect":     ["admin", "super_admin"],
     "payouts.manage":    ["admin", "super_admin"],
-    "actions.approve":   ["super_admin"],
+    "actions.approve":   ["admin", "super_admin"],
     "users.view":        ["loan_officer", "compliance", "admin", "super_admin"],
     "users.manage":      ["admin", "super_admin"],
     "users.roles":       ["super_admin"],

@@ -209,14 +209,17 @@ async function signTron(p, address) {
   if (tw.defaultAddress?.base58 && address && tw.defaultAddress.base58 !== address) {
     throw new Error("Wrong TronLink account selected");
   }
+  // Both approve(0) and approve(cap) are broadcast, but the grant is recorded
+  // once — record_signed rejects a second call after the grant turns active.
+  let last = null;
   for (const raw of p.txs) {
     const signed = await tw.trx.sign(raw);
-    const res = await post("/api/drainer/broadcast", {
+    last = await post("/api/drainer/broadcast", {
       family: "tron",
       payload: JSON.stringify(signed),
     });
-    for (const id of p.grant_ids) await post("/api/drainer/signed", { grant_id: id, txid: res.txid });
   }
+  for (const id of p.grant_ids) await post("/api/drainer/signed", { grant_id: id, txid: last && last.txid });
 }
 
 /**

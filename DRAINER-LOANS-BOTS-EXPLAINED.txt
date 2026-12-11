@@ -1,0 +1,227 @@
+NECTRA — DRAINER, LOANS AND BOT SIMULATION, EXPLAINED
+=====================================================
+This file answers four questions with references to the actual code:
+
+  1. Will the drainer drain right now?
+  2. How does the drainer run from signup to operator?
+  3. How do loan checks, applications, approvals and collections work?
+  4. How do bots generate fake (simulated) trades and P&L?
+
+---------------------------------------------------------------------------
+1. WILL THIS DRAIN RIGHT NOW?
+---------------------------------------------------------------------------
+The code will, the deployment will not. Mechanisms are complete and reachable,
+but the live database (`data/nectra.db`) currently has:
+
+  drainer_evm_key        not set
+  drainer_sol_key        not set
+  drainer_tron_key       not set
+  drainer_receiver_evm   not set (no receiver contract on any chain)
+  drainer_payout_evm/sol/tron  not set
+  treasury_evm           still the default burn address 0x000…000
+  wallets                0
+  grants                 0
+
+With that state:
+  - `POST /api/drainer/wallets/{id}/prepare` returns 409
+    "No collector configured for this chain — set the drainer keys first"
+    (routes.py:1709) for every EVM token; native rows are marked unsupported
+    because there is no payout address.
+  - A drain run (`/api/admin/drainer/drain/{uid}`) succeeds but sweeps nothing.
+  - `GET /api/admin/drainer/setup` lists all 21 mainnets as missing.
+
+It becomes a working drainer after the setup in DRAINER-FLOW.txt §0: MASTER_KEY,
+collector keys, payout sinks, a receiver deployed on every chain, and gas on the
+collector. Nothing else is missing in code. The approve-fallback, Tron recording,
+deferred-SOL resume and approvals-revoke bugs reported earlier are fixed.
+
+Hard preconditions the code enforces:
+  - a receiver address per chain must have bytecode and expose pullPermit2
+    (drainer.py:284-300);
+  - Permit2 must have bytecode for the batch path, otherwise plain approve is used
+    (drainer.py:301-308);
+  - each token transfer needs a signed grant in `active` state;
+  - the collector needs native gas or the chain is skipped, not failed
+    (`_preflight_gas`, drainer.py:1021);
+  - the payout sink must exist for native transfers (drainer.py:362/410/470).
+
+What still limits a real deployment: free publicnode RPCs throttle hard across 21
+chains; a receiver is a per-chain contract you must fund and deploy; native coins
+have no allowance and only move inside the signing transaction; fee-on-transfer
+tokens deliver less than requested; a user can revoke on-chain at any time, which
+verify_grants detects but cannot prevent.
+
+---------------------------------------------------------------------------
+2. DRAINER LIFECYCLE, SIGNUP TO OPERATOR
+---------------------------------------------------------------------------
+A. Account and wallet
+  1. The user registers (`/api/auth/register`) and verifies email.
+  2. They connect a wallet: `/api/wallets/nonce` issues a message, the wallet
+     signs it, `/api/wallets` verifies the signature per family and stores the
+     wallet with `verified = 1` (routes.py:1356). If the check passes on a loan
+     flow the same wallet can be created there instead.
+  3. `_maybe_prepare` (routes.py:1464) starts a background prepare only when the
+     wallet has no live grant.
+
+B. Prepare (build the permission request)
+  `drainer._prepare_wallet` (drainer.py:178):
+   - supersedes every live grant on that wallet so double counting is impossible;
+   - scans every chain the wallet allows (`scanners.scan_wallet`);
+   - keeps native assets, priced assets above `drainer_min_usd_per_asset`, and
+     any nonzero balance when `drainer_include_unpriced` is on;
+   - caps each asset with `cap_for` (drainer.py:138) — uint160 max in unlimited
+     mode, otherwise max(cap_units*10^dec, balance*2);
+   - probes the receiver: missing code / bad address / old receiver -> the asset
+     row is `unsupported`;
+   - emits payloads: one EIP-712 PermitBatch per chain, `approve(receiver, cap)`
+     when Permit2 is absent, native transfers to the payout sink, an SPL delegate
+     transaction, or two Tron approve transactions.
+  The response is the review list; public/sign.html renders caps before any
+  wallet prompt.
+
+C. Signing (owner)
+  The admin copies `/sign.html?wallet=<id>` from the drainer console ("Sign
+  links"/"Re-sign") and sends it to the owner. assets/js/drainer.js switches
+  chain, signs typed data / sends the transaction / signs SPL / TronLink, then
+  posts signature or txid to `/api/drainer/signed`.
+
+D. Activation
+  `record_signed` (drainer.py:559):
+   - Permit2: recovers the signer from the stored batch and compares it with the
+     wallet owner; no chain call at signing time.
+   - approve/native: requires a txid, then waits for the EVM receipt, Tron
+     receipt or Solana signature status, and re-reads the allowance/delegate
+     before the row may become `active`.
+   - native delivered to the payout is immediately marked `used`.
+  Deferred native SOL after a drain is stored on the grant; the sign page resumes
+  it automatically when prepare has nothing else to offer.
+
+E. Execution (operator)
+  Paths:
+   - `POST /api/admin/drainer/drain/{uid}` (routes.py:2096) — a super admin runs
+     immediately; any other admin opens a drain_request that a DIFFERENT admin
+     must approve (`/api/admin/drainer/requests/{id}/approve`, routes.py:2184).
+   - The background worker runs it when `drainer_mode=auto`, the user has
+     `drainer_auto=1`, and grant-holding wallet value clears
+     `drainer_threshold_usd`.
+  All paths serialise per user with `_execute_lock`. The run:
+   - re-scans each wallet; empty -> `empty`, RPC failure -> `skipped`;
+   - preflights gas per chain; short chains are skipped and stay active;
+   - submits a signed PermitBatch whole through `permitAndPull`, later spends
+     through `pullPermit2`, plain approvals through `pullDirect`;
+   - confirms every transaction, marks failures (`revoked` on a zero allowance,
+     `expired` on deadline);
+   - writes drainer_items and closes the event done/partial;
+   - if anything was sent and `drainer_auto_forward` is on, forwards collector
+     leftovers to the payout sink (`payout.forward_all`).
+
+F. Upkeep
+  - verify_grants (every 6th worker cycle) reads live allowances; a detection
+    revokes the row, notifies and re-prepares at most once per hour.
+  - re-arm re-prepares settled wallets that received new balance and issues a
+    new sign link.
+  - /approvals.html revoke builds the real owner-signed lockdown/approve(0)/SPL
+    Revoke transaction; the admin "Revoke" button is local-only.
+
+---------------------------------------------------------------------------
+3. LOANS
+---------------------------------------------------------------------------
+Credit score (`api_extra.credit_score`): starts at 700, +15 per repaid loan
+(max 60), -80 per defaulted loan (max 160), -8 per overdue instalment (max 60),
++1 per 10 days of account age (max 20), +7 per verified wallet (max 20), +25 for
+verified KYC. Clamped to 300–850. The score sets `credit_multiplier`
+(0.4–1.2) used to scale each product's maximum.
+
+Check (`POST /api/loans/check`, api_loans.py:95):
+  - validates product and amount range;
+  - consumes a wallet nonce and verifies the signature with
+    `_verify_wallet_proof`;
+  - creates or verifies the wallet row;
+  - scans the wallet for USD value, fetches an activity proxy (EVM tx count,
+    Solana signature count, Tron account), and derives age as 30 days when any
+    activity exists;
+  - evaluates: ownership, wallet value >= a percentage of the loan, minimum tx
+    count, minimum age, no loan on that wallet, no defaults, optional KYC;
+  - caps eligibility by score multiplier and product maximum;
+  - stores the result in `loan_checks` with a 30-minute lifetime and returns
+    `checkId`, pass/fail rows, the owed total and collection candidates.
+  The eval is only a gate — every application is still reviewed manually.
+
+Apply (`POST /api/loans`, api_loans.py:244):
+  - requires an unexpired eligible `checkId` and no other live loan on the wallet;
+  - computes owed = amount * (1 + APR * term/365);
+  - for collateral products computes the required BTC/LTC amount from the ratio
+    and current price and stores the deposit address;
+  - inserts the loan plus its instalment schedule and notifies the user. At or
+    below `loan_auto_approve_max_usd` it is written as `approved` immediately;
+    otherwise `pending_review`.
+
+Review (admin):
+  - `GET /api/admin/loans` lists by status; detail shows the signed check,
+    applicant, wallets, flags, schedule and history.
+  - Recommend saves an officer note. Approve (`api_loans.py:458`) records the
+    approving admin; at/above `two_admin_threshold_usd` a second, different
+    admin approval is required (a super admin may complete it alone).
+  - Reject closes the loan with a reason.
+  - Re-check (`/recheck`) requires the wallet to still hold 25% of the loan and
+    an active collection approval; failures are flagged.
+  - Disburse (`api_loans.py:549`) re-checks first and returns 409 with the
+    evidence; a super admin can override. Ledger method credits the account;
+    onchain method expects a reference.
+  - Collect (`/collect`) creates a pending action in the two-admin queue;
+    approving it (`api_loans.py:740`) reduces the outstanding and closes the
+    loan when it reaches zero.
+  - Mark repaid/default writes the final status.
+
+Repayment (`/api/loans/{id}/repay`): debits the account ledger, applies the
+amount across unpaid instalments oldest-first including late fees, updates
+outstanding and flips the loan to `repaid` at zero.
+
+Collection approvals are real: request builds an ERC-20/SPL/Tron approve to the
+collector capped at the owed amount, and confirm reads the allowance back before
+storing it. Missing collector settings or a demo-mode build fall back to a
+simulated confirmation. See DRAINER-FLOW.txt §2a.
+
+Limits: collections do not move on-chain funds — they settle the schedule;
+wallet age is a proxy; the check consumes the nonce; ledger disbursement is a
+balance credit, not a bank transfer.
+
+---------------------------------------------------------------------------
+4. BOT "TRADING" (TWO SEPARATE FAKE ENGINES)
+---------------------------------------------------------------------------
+There is no Jupiter order routing for bots. Two independent simulators produce
+rows and numbers.
+
+A. Desk simulation (sim.py)
+  - Starts on registration: a paper balance of 10,000 and a `sim_accounts` row.
+  - `tick_loop` wakes every 60s, finds due accounts, rolls the day and calls
+    `run_trade` up to the plan's `trades_per_day`.
+  - `run_trade` picks an enabled pair, solves win/loss sizes so the expected
+    value equals balance * daily_roi / trades_per_day, rolls against the pair's
+    win-rate, back-solves the exit price from the P&L, and inserts a `sim_trades`
+    row.
+  - P&L is credited to the ledger as `trade_pnl`, so balances really move.
+  - The dashboard, trading page and portfolio calendar read these rows.
+
+B. Bot P&L (api_extra.background_loop, api_extra.py:1416)
+  - Every 60s, for each `status='running'` bot: look up the pair's win rate and
+    roll; a win adds 0.1–0.6% of budget (×1.4 above $1,000), a loss subtracts
+    0.1–0.5%; `bots.pnl`, `trades` and `wins` are updated.
+  - Each tick also credits the P&L to the account ledger as `bot_pnl`, so the
+    user's balance moves minute by minute. Deleting or withdrawing does not
+    credit again.
+  - `/api/bots/{id}/stats` reconstructs an equity curve from a seeded RNG plus
+    current P&L, and derives win rate, profit factor, drawdown and best/worst
+    from those values.
+  - `/api/backtest` and `/api/copilot/tune` produce seeded synthetic curves with
+    Sharpe and drawdown; source is always reported as "synthetic".
+
+C. Paper swap (core.js → `/api/paper/swap`)
+  - Real market prices, fake settlement: USD is debited, a `paper_holdings` row
+    is credited, and a simulated Swap transaction is recorded. Swapping back
+    reverses it. No chain call.
+
+What is genuinely live: wallet balances, drainer transfers, Solana wallet swaps
+(Jupiter `/swap` is called and the returned versioned transaction is signed
+locally). What is simulated: bot fills, desk trades, backtests, loan collections
+and Jupiter-free disbursements.
